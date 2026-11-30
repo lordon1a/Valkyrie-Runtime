@@ -2,7 +2,7 @@
 
 > Rewrite this whole file at the end of every session (rules: `AGENTS.md` §2). Keep it under one screen.
 
-**Updated:** 2026-11-30 · **by:** Claude (Opus) · **branch:** `main` · **last code commit:** `10ec4cb`
+**Updated:** 2026-11-30 · **by:** Claude (Opus) · **branch:** `main` · **last code commit:** `868244d`
 
 ## Goal right now
 
@@ -29,15 +29,24 @@ crash). In parallel, design work on **release on send** for the streaming pool (
 
 ## Next step (exactly)
 
-1. Longer world run with auto-Enter and stills at late frames:
+Build **release on send** for the streaming pool (README §5.4, DECISIONS D7).
 
-   ```
-   bash araclar/kosu.sh 600 "world: 600 s, stills late" VICTORY_STILLS=3600,6000,9000,12000
-   ```
+Evidence that it pays (run_0097, `VICTORY_MEM_RESIDUE=2`):
+- 87% of pool pages sent to the card are never touched by the CPU again.
+- 11.7% are read and 1.6% are written. Those are CPU metadata mixed into pool pages ('PSIN' headers, object
+  fields, vtable stores).
+- Our own code read 0 sent pages in that window.
 
-   Keep a background loop appending `Enter:200` to `C:\CLLL\.calisma\nr-run\input\keys.txt` every 2.5 s from 25 s.
-2. Open every still image before trusting any counter.
-3. If the run dies, read the first `OLAY` line in `run_XXXX/olaylar.log`; that is the first cause.
+Plan:
+1. `mem/src/pages.rs`: per-page sections for the pool (flags 0x380), created lazily.
+2. On `graphics_page_sent`: unmap the CPU views, leave a no-access placeholder, close the section.
+3. Fault handler: on touch, create a section, read the page back from the card copy, map it, and mark it
+   "CPU page" (never released again).
+4. Switch `VICTORY_POOL_DROP` (default off until proven), with counters for released, faulted back and
+   readback MB.
+
+Also: run_0095 showed that 240 s in run_0094 was luck. The guard cut at 155 s on real commit exhaustion
+(35.5 / 35.8 GB).
 
 ## Verify
 
