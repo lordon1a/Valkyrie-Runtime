@@ -1,0 +1,48 @@
+# CPU-1. Windows compatibility for the console's AMD instructions on CPUs without them.
+# name RVA len FNV-1a64 replacement [counter end]
+# CLZERO spans include the whole loop and its back edge. The zero helper at 04e8aa10
+# is called from 04e8a9f8. Six loops update RAX after CLZERO, four copy the counter
+# to RAX and advance the counter before CLZERO. Branches enter each span at its start.
+# 04c81c97 is excluded: 0f 01 fc lies inside the rel32 operand of CALL at 04c81c95.
+# MONITORX uses implicit RAX, ECX and EDX. MWAITX uses implicit EAX, ECX and EBX.
+cpu-01 04e8aa70 12 fd416e81a4cd5549 cpu-clzero-loop rax r10 # CPU-1
+cpu-02 04e8aa90 12 fd416e81a4cd5549 cpu-clzero-loop rax r10 # CPU-1
+cpu-03 04e8aab0 12 b4fc36817b0665b1 cpu-clzero-loop rax r9 # CPU-1
+cpu-04 04e8aad0 12 708ade815480ed99 cpu-clzero-loop rax r8 # CPU-1
+cpu-05 04e8aaf0 12 824f464e61d6662d cpu-clzero-loop rax rdx # CPU-1
+cpu-06 04e8ab2d 12 fd416e81a4cd5549 cpu-clzero-loop rax r10 # CPU-1
+cpu-07 04e8ab4c 15 b1fad51c2f0a42f9 cpu-clzero-loop r10 r11 # CPU-1
+cpu-08 04e8ab6b 15 a9157078c657c237 cpu-clzero-loop r9 r10 # CPU-1
+cpu-09 04e8ab8a 15 2af65614384a2585 cpu-clzero-loop r8 r9 # CPU-1
+cpu-10 04e8abad 15 6806a1e33a0b63a7 cpu-clzero-loop rdx r8 # CPU-1
+cpu-11 04fb0bd7 3 04a00918849a5395 cpu-monitorx # CPU-1
+cpu-12 04fb0c00 3 04a00818849a51e2 cpu-mwaitx # CPU-1
+cpu-13 04fb0d21 3 04a00918849a5395 cpu-monitorx # CPU-1
+cpu-14 04fb0d52 3 04a00818849a51e2 cpu-mwaitx # CPU-1
+
+# CPU-2. Immediate INSERTQ (SSE4A). Seventeen instruction starts decoded from
+# .pdata entry points. 0546d4a2 and 055b1811 are in leaf functions decoded from
+# relocatable .rdata function pointers to 0546d440 and 055b17d0, respectively.
+# The no-REX byte scan finds 12 sites; seven more have REX. All 19 are instructions.
+# .text linear and .pdata-anchored disassembly found no direct branch into any span.
+# No .pdata start, export, or base-relocated function pointer targets a span interior.
+# The stub preserves the upper qword; an undefined field leaves the destination unchanged.
+cpu-15 0027c8f2 7 94f7d0202101e671 cpu-insertq # CPU-2
+cpu-16 0027e9f1 7 4fabf81ff9c1f119 cpu-insertq # CPU-2
+cpu-17 002e7ff1 6 030ce056c2886e01 cpu-insertq # CPU-2
+cpu-18 007f1ac9 7 96312d643cf08211 cpu-insertq # CPU-2
+cpu-19 007f1b29 6 dc8a6a561bb864eb cpu-insertq # CPU-2
+cpu-20 007f1b38 6 224322564354f5c3 cpu-insertq # CPU-2
+cpu-21 007f1b44 6 678efa566a94eb1b cpu-insertq # CPU-2
+cpu-22 00f75fb3 7 e802ea64fc484e1e cpu-insertq # CPU-2
+cpu-23 00f762b7 7 e802ea64fc484e1e cpu-insertq # CPU-2
+cpu-24 00f765b5 7 e802ea64fc484e1e cpu-insertq # CPU-2
+cpu-25 00f768b0 7 e802ea64fc484e1e cpu-insertq # CPU-2
+cpu-26 0269dcb2 6 10f04c5639852ecd cpu-insertq # CPU-2
+cpu-27 032bc150 6 e97d0f56b42ca0c0 cpu-insertq # CPU-2
+cpu-28 043d440e 6 fab4dd56bde59266 cpu-insertq # CPU-2
+cpu-29 043d491b 6 fab4dd56bde59266 cpu-insertq # CPU-2
+cpu-30 0455bac7 6 48aa2856ea0d78d1 cpu-insertq # CPU-2
+cpu-31 05084782 6 fab4ed56bde5ad96 cpu-insertq # CPU-2
+cpu-32 0546d4a2 6 fab4ed56bde5ad96 cpu-insertq # CPU-2
+cpu-33 055b1811 6 48aa2056ea0d6b39 cpu-insertq # CPU-2

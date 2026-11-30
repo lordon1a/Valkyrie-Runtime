@@ -166,7 +166,7 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         host::stop!("gfx: a present of two planes: the compose pass is not written (the first plane shown)", ());
     }
     // Series S (30.11): iki düzlem geliyor; hangisinin resim taşıdığı teşhis için ilk sunumda ikisi
-    // de loglanır. VICTORY_PRESENT_PLANE=<i> gösterilen düzlemi seçer (varsayılan 0).
+    // de loglanır. VICTORY_PRESENT_PLANE=<i> gösterilen düzlemi seçer (varsayılan son düzlem: Series S'te 4K UI düzlemi; oyun düzlemi 0 birleştirilmez).
     static PLANES_LOGGED: std::sync::Once = std::sync::Once::new();
     if n > 1 {
         PLANES_LOGGED.call_once(|| {
@@ -182,7 +182,13 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
             }
         });
     }
-    let pick = std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0).min(n - 1) as usize;
+    for i in 0..n as usize {
+        let q = unsafe { &*(planes.add(i * 0x48) as *const Plane) };
+        if q.resource_count > 0 && !q.resources.is_null() {
+            crate::census_presented(unsafe { *q.resources });
+        }
+    }
+    let pick = std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(n - 1).min(n - 1) as usize;
     let k = host::frames::present_called();
     let p = unsafe { &*(planes.add(pick * 0x48) as *const Plane) };
     let surface = unsafe { *p.resources };

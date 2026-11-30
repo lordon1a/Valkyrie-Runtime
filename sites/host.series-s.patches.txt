@@ -1,0 +1,14 @@
+# Series S (VICTORY_SERIES_S=1, K1 bellek profili, 30.11): oyun kendi ölçekleyicisinde kalsın, FSR'a geçmesin.
+# FSR nesnesinin yuva 1'i (0x145ebe2d0) "or byte [rdx], 0x40; ret": yetenek bitini 0x40 açar; seçici
+# (FUN_1407e93f0) yalnız konsol türü 6 + bu bit varken FSR'ı seçer (answers/fsr-dll.md, ledger X-719).
+# 0x40 -> 0x00: FSR hiçbir bit bildirmez, seçici tür 6'ya (oyunun kendi ölçekleyicisi) döner.
+# Series X'te seçici bu biti hiç kullanmaz (FSR yalnız tür 6'da), yani yama orada etkisizdir.
+# name rva len fnv1a64 replacement  # ledger
+fsr_caps_off 05ebe2d0 4 f3026daa86e25afa 800a00c3  # X-719
+# Küçük konsolun önyükleme havuz satırı (0x146186258, X-170): e2 = yazma-birleşik havuz (seçici FUN_144fc99c0, dl=2).
+# 30.11 run_0031: 1277 MiB'lık e2 11,8 sn'de doldu (0x60000'lık ayırma, FUN_144fac3c0 -> 0x142219650 int3).
+# Series X'in e2'si (2199 MiB) konur; resim değişmez, yalnız bu havuzun kapasitesi. Series X'te bu satır okunmaz.
+#small_pool_e2 06186268 8 39cac2f8630bf5b8 0000708900000000  # X-170
+# Derinlik/hedef görünümlerinin sayfa bütçesi (FUN_141d488a0 -> qword 0x1475eaeb8, 64 KiB sayfa): küçük 0x1290 (297 MiB), X 0x2c60 (710 MiB).
+# 30.11 run_0032: FUN_142473850 görünümleri yeniden yaparken 320 MiB istedi, 0x142473e88'de int3. Küçük konsolda da X'in bütçesi.
+small_target_pages 01d488ac 5 5fc6ce1de6335aed b8602c0000  # yeni (30.11)

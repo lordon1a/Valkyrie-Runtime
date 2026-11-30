@@ -2001,6 +2001,42 @@ fn off_256(what: &str, addr: u64, gpu: u64, counter: &'static host::Counter) -> 
     true
 }
 
+static CB_MIRRORED: host::Counter = host::Counter::new("gfx: constant buffers off the 256-byte line copied to the mirror ring (VICTORY_CB_MIRROR=0 kapatır)");
+
+/// Series S siyah ekranının kökü (30.11): 256 bayt hizasında olmayan sabit tamponun baytları,
+/// görünüm yapılırken 256 hizalı bir upload halkasına kopyalanır; görünüm o kopyayı gösterir.
+/// Series S UI'ı bu tamponlarla çizer (0x80 hizalı, ...ff80); kopyasız siyah. `VICTORY_CB_MIRROR=0` kapatır. Kopya görünüm anının baytlarıdır (sonraki CPU yazıları görünmez).
+fn cb_mirror(dev: &ID3D12Device, addr: u64, bytes: u32) -> Option<(*mut c_void, u64)> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_CB_MIRROR").as_deref() != Ok("0")) {
+        return None;
+    }
+    const RING: u64 = 32 << 20;
+    static R: OnceLock<Option<(usize, usize, u64)>> = OnceLock::new();
+    static CUR: AtomicU64 = AtomicU64::new(0);
+    let &(res, cpu, gpu) = R.get_or_init(|| {
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: RING, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) }.ok()?;
+        let r = r?;
+        mem::ledger::resource("gfx: constant mirror ring", &r);
+        let mut p = std::ptr::null_mut();
+        unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
+        let g = unsafe { r.GetGPUVirtualAddress() };
+        Some((r.into_raw() as usize, p as usize, g))
+    }).as_ref()?;
+    let size = (bytes as u64).div_ceil(256) * 256;
+    let at = CUR.fetch_add(size, Relaxed) % RING;
+    let at = if at + size > RING { CUR.fetch_add(RING - at, Relaxed); 0 } else { at };
+    unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, (cpu + at as usize) as *mut u8, bytes as usize) };
+    CB_MIRRORED.hit();
+    Some((res as *mut c_void, gpu + at))
+}
+
 // exe: C-01#14
 static CBVS: host::Counter = host::Counter::new("gfx: constant-buffer views (raw buffer views over the home)");
 static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer views off the 16-byte line (remainder in the table)");
@@ -2048,6 +2084,9 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         if home.gpu != 0 && home.gpu % 256 == 0 {
             REAL_CBVS.hit();
             return viewcache::cbv(&dev, home.resource.as_raw(), home.gpu, bytes, h);
+        }
+        if let Some((res, gpu)) = cb_mirror(&dev, addr, bytes) {
+            return viewcache::cbv(&dev, res, gpu, bytes, h);
         }
         off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
         return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h);
@@ -3762,6 +3801,13 @@ fn census(list: *mut c_void, what: std::fmt::Arguments) {
     }).collect();
     let views = if engine::on() { pre(list).eng.lock().unwrap().views_text() } else { String::new() };
     host::log!("gfx: census present {n}: {what} on {}: pipeline {num} [{progs}] into [{}]; root views [{views}]", object_name(real_of(list)), targets.join(", "));
+    // Teşhis (Series S siyah ekran, 30.11): sunulan yüzeye çizen listenin izi, sayım sunumunda bir kez.
+    if targets.iter().any(|t| t.contains("presented surface")) {
+        static DUMPED: AtomicU32 = AtomicU32::new(0);
+        if n >= 300 && DUMPED.fetch_add(1, Relaxed) < 2 {
+            trace::dump(list, "census: a draw into the presented surface");
+        }
+    }
 }
 
 /// The frame's work (TOP10 a3): draws, dispatches, mesh dispatches, indirect executes and

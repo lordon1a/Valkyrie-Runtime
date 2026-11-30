@@ -44,7 +44,7 @@ BEKCI=$!
 env RT_IMPORTS='C:\CLLL\.calisma\yeni-runtime\k0_harita\imports.json' RT_WATCH='C:\CLLL\.calisma\yeni-runtime\k0_harita\watch_addrs.json' \
     RT_RUNS='C:\CLLL\.calisma\nr-run' RT_GATE=K1 RT_VARIABLE="$DEGISKEN" RT_RUN_SECONDS="$SURE" \
     VICTORY_GAME='C:\Users\lordo\Downloads\GTA6.Xbox.v1.0.2.1' \
-    VICTORY_SITES='C:\CLLL\.calisma\native-runtime-notes\sites' \
+    VICTORY_SITES='C:\CLLL\.calisma\yeni-runtime\sites' \
     VICTORY_LOGS='C:\CLLL\.calisma\nr-run\logs' VICTORY_STORAGE='C:\CLLL\.calisma\nr-run\storage' \
     VICTORY_CACHE='C:\CLLL\.calisma\nr-run\cache' VICTORY_ENGINE_CACHE='C:\CLLL\.calisma\nr-run\native-cache-x' \
     VICTORY_OVERLAY=0 VICTORY_DXC='C:\CLLL\.calisma\xcl_tools\dxc\bin\x64' VICTORY_SHADERS=engine \
