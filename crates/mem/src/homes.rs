@@ -475,7 +475,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     slow_bind(region.what, access);
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
-            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)?;
+            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev, region.what)?;
             Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
         }
         Home::Placeholder | Home::Part => {
@@ -484,7 +484,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 let s = crate::state();
                 (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
             };
-            let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev)?;
+            let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev, "bölüm (placeholder/parça)")?;
             Some(at(&r, off, left as u64, pc_class(va)))
         }
     }
@@ -547,6 +547,7 @@ fn opened(
     open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
     size: u64,
     dev: &ID3D12Device3,
+    what: &'static str,
 ) -> Option<ID3D12Resource> {
     let mut g = OPENED_HEAPS.lock().unwrap();
     let h = g.get_or_insert_with(Default::default);
@@ -557,6 +558,8 @@ fn opened(
     match made {
         Ok(r) => {
             OPENED.hit();
+            // Teşhis (K1): zaten commit edilmiş PC belleği heap olarak açıldı; yeni commit değil, DXGI NON_LOCAL'da sayılır.
+            crate::ledger::opened_existing(what, size);
             map(h).insert(key, Res(r.clone()));
             Some(r)
         }

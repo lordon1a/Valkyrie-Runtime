@@ -16,6 +16,7 @@ static OWNERS: Mutex<BTreeMap<&'static str, (i64, i64)>> = Mutex::new(BTreeMap::
 /// Each live committed resource's tag: its owner, bytes and description (the largest are listed).
 /// Teşhis (K1 röntgeni): kartın değil PC belleğinin Direct3D nesneleri (upload, readback, L0),
 /// sahibine göre yapılan toplam: (byte, nesne). Serbest bırakılan düşülmez.
+static PC_ONCE: std::sync::Once = std::sync::Once::new();
 static PC_MADE: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
 fn pc_made(owner: &str, p: &D3D12_HEAP_PROPERTIES, bytes: u64) {
     let kind = match p.Type {
@@ -24,10 +25,18 @@ fn pc_made(owner: &str, p: &D3D12_HEAP_PROPERTIES, bytes: u64) {
         D3D12_HEAP_TYPE_CUSTOM => "CUSTOM-L0",
         _ => "diğer",
     };
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| gozlem::alarm::add_dump("Direct3D PC belleği (yapılan, sahibine göre)", pc_dump));
+    PC_ONCE.call_once(|| gozlem::alarm::add_dump("Direct3D PC belleği (yapılan, sahibine göre)", pc_dump));
     let mut g = PC_MADE.lock().unwrap();
     let e = g.entry(format!("{owner} [{kind}]")).or_default();
+    e.0 += bytes;
+    e.1 += 1;
+}
+/// Teşhis (K1): zaten commit edilmiş PC belleğinin Direct3D heap olarak açılması (OpenExistingHeapFrom*).
+/// Yeni bellek değildir; aynı sayfalar DXGI NON_LOCAL kullanımında bir kez daha sayılır.
+pub fn opened_existing(what: &str, bytes: u64) {
+    PC_ONCE.call_once(|| gozlem::alarm::add_dump("Direct3D PC belleği (yapılan, sahibine göre)", pc_dump));
+    let mut g = PC_MADE.lock().unwrap();
+    let e = g.entry(format!("AÇILAN (aynı bellek) {what}")).or_default();
     e.0 += bytes;
     e.1 += 1;
 }

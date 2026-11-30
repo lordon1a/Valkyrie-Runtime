@@ -60,7 +60,7 @@ static VRAM_NOW: AtomicU64 = AtomicU64::new(NONE);
 static VRAM_BUDGET_NOW: AtomicU64 = AtomicU64::new(0);
 static SHARED: AtomicU64 = AtomicU64::new(0);
 static SHARED_NOW: AtomicU64 = AtomicU64::new(NONE);
-/// Takılma görülünce çağrılır (app: koşuyu raporla bitirir). Kalp atışı thread'inden çağrılır.
+/// Takılma ya da PC koruması tetiklenince çağrılır (app: koşuyu raporla bitirir). Kalp atışı thread'inden çağrılır.
 pub static ON_STUCK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 static DUMPS: Mutex<Vec<(&'static str, fn() -> Vec<String>)>> = Mutex::new(Vec::new());
 
@@ -151,6 +151,25 @@ pub fn sample() -> String {
             event("BELLEK", &format!("boş fiziksel RAM {:.0} MB", mb(m.ram_free)));
         }
     }
+    // PC koruması (30.11: commit 65240/65240'a vurdu, oyun çöktü, ardından Windows da düştü):
+    // boş commit < 400 MB ya da boş RAM < 150 MB, 3 örnek üst üste sürerse koşu hemen biter.
+    if let Some(m) = sys {
+        static LOW: AtomicU64 = AtomicU64::new(0);
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        let low = mb(m.commit_limit.saturating_sub(m.commit_used)) < 400.0 || mb(m.ram_free) < 150.0;
+        let n = if low { LOW.fetch_add(1, Relaxed) + 1 } else { LOW.store(0, Relaxed); 0 };
+        if n >= 3 && !FIRED.swap(true, Relaxed) {
+            let text = format!(
+                "PC KORUMA: 3 s boyunca bellek tükendi (boş commit {:.0} MB, boş RAM {:.0} MB): koşu kapatılıyor",
+                mb(m.commit_limit.saturating_sub(m.commit_used)),
+                mb(m.ram_free)
+            );
+            event("KORUMA", &text);
+            if let Some(f) = ON_STUCK.get() {
+                f(&text);
+            }
+        }
+    }
     // Takılma: kareler başladıktan sonra 15 s boyunca hiç yeni kare yoksa bir kez olay.
     {
         static LAST: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
@@ -161,7 +180,7 @@ pub fn sample() -> String {
             *l = (frames, Some(Instant::now()));
         } else if frames > 0 && l.1.is_some_and(|t| t.elapsed().as_secs() >= 15) && !STUCK.swap(true, Relaxed) {
             drop(l);
-            let text = format!("15 s'dir yeni kare yok (kare {frames} de duruyor)");
+            let text = format!("TAKILMA: 15 s'dir yeni kare yok (kare {frames} de duruyor)");
             event("TAKILMA", &text);
             if let Some(f) = ON_STUCK.get() {
                 f(&text);

@@ -30,9 +30,9 @@ fn main() {
             })
             .expect("süre thread'i");
     }
-    // Takılma (15 s yeni kare yok): koşu raporla biter. Kalp atışı thread'i kendini beklemesin diye ayrı thread.
+    // Takılma (15 s yeni kare yok) ya da PC koruması (bellek tükendi): koşu raporla biter. Kalp atışı thread'i kendini beklemesin diye ayrı thread.
     let _ = gozlem::alarm::ON_STUCK.set(|t| {
-        let r = format!("TAKILMA: {t}");
+        let r = t.to_string();
         let _ = std::thread::Builder::new().name("rt-takilma".into()).spawn(move || host::end_run(&r));
     });
     // Teşhis kancası; 30.11 koşusunda takıldı (siyah ekran), kilit düzeltildi ama varsayılan kapalı.

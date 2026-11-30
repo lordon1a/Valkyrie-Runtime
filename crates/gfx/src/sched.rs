@@ -160,6 +160,11 @@ pub(crate) struct ListSched {
     writes: Vec<(usize, u64)>,
     /// The recording's allocator (real), for the PC lists after a cut.
     alloc: usize,
+    /// Tek Ev (K1): our own allocator the recording is on (0: the game's; on with `VICTORY_OWN_ALLOC=1`).
+    own: usize,
+    /// The allocator the last recording was on, with its PC lists: to the pool once the game
+    /// list's PC reset has moved off it (`after_reset`).
+    leaving: Option<(i32, usize, Vec<usize>)>,
     keep: Keep,
     /// Queries begun and not ended (a cut inside one is refused by Direct3D).
     open_queries: i32,
@@ -170,6 +175,64 @@ impl Drop for ListSched {
         for s in self.segs.drain(..) {
             give_back(s.list);
         }
+    }
+}
+
+// --- Command memory: ours, not the game's allocators (Tek Ev, K1). ----------------------------
+//
+// The console game hands its command memory in itself (allocator slot 9) and resets its
+// allocators rarely (30.11: 450 made, 15 resets in 17 s); a PC allocator keeps every recording's
+// memory until its own reset, so the driver's command memory (write-combined PC memory) grew
+// ~200 MB/s to the commit limit. Each game recording is on an allocator of ours instead; an
+// allocator is reset and used again once every PC list recorded on it has ended its last run.
+// A game list released keeps its allocator out of the pool (its runs may still be on the card).
+
+/// (type, allocator, the PC lists recorded on it).
+static OWN_POOL: Mutex<Vec<(i32, usize, Vec<usize>)>> = Mutex::new(Vec::new());
+static OWN_MADE: host::Counter = host::Counter::new("gfx: command allocators of ours made (Tek Ev: the game's recordings are on ours)");
+static OWN_REUSED: host::Counter = host::Counter::new("gfx: command allocators of ours reset and used again (all their lists' runs ended)");
+
+pub(crate) fn own_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // 30.11 ölçüm: doğru çalışıyor (637 yapıldı, 369 tekrar kullanıldı) ama write-combine büyümesini
+    // değiştirmedi (15 s'de yine 2,9 GB). Kanıtlanmış faydası yok: varsayılan kapalı, `VICTORY_OWN_ALLOC=1` açar.
+    *ON.get_or_init(|| std::env::var("VICTORY_OWN_ALLOC").as_deref() == Ok("1"))
+}
+
+/// An allocator of ours of type `ty` free to record on: a pooled one, reset, or a new one.
+pub(crate) fn own_allocator(ty: i32) -> Option<usize> {
+    let reuse = {
+        let mut pool = OWN_POOL.lock().unwrap();
+        pool.iter().position(|(t, _, lists)| *t == ty && lists.iter().all(|&l| done(l))).map(|i| pool.swap_remove(i).1)
+    };
+    if let Some(a) = reuse {
+        let raw = a as *mut c_void;
+        let al = unsafe { ID3D12CommandAllocator::from_raw_borrowed(&raw) }.unwrap();
+        if unsafe { al.Reset() }.is_ok() {
+            OWN_REUSED.hit();
+            return Some(a);
+        }
+        host::log!("gfx: a pooled allocator of ours refused its reset; a new one instead");
+    }
+    let dev = crate::device()?;
+    let a: windows::core::Result<ID3D12CommandAllocator> = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE(ty)) };
+    match a {
+        Ok(a) => {
+            OWN_MADE.hit();
+            Some(a.into_raw() as usize)
+        }
+        Err(e) => {
+            host::log!("gfx: an allocator of ours could not be made: {e}");
+            None
+        }
+    }
+}
+
+/// After the game list's PC list was reset onto the new allocator: the old one to the pool.
+pub(crate) unsafe fn after_reset(l: *mut c_void) {
+    let leaving = crate::pre(l).sched.lock().unwrap().leaving.take();
+    if let Some(e) = leaving {
+        OWN_POOL.lock().unwrap().push(e);
     }
 }
 
@@ -208,10 +271,12 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
         return Some(l);
     }
     static MADE: AtomicUsize = AtomicUsize::new(0);
+    static CUT_LISTS_MADE: host::Counter = host::Counter::new("gfx: PC lists made for the parts after a cut (none pooled was free)");
     let dev = crate::device()?;
     let made: windows::core::Result<List> = unsafe { dev.CreateCommandList(0, ty, a, p) };
     match made {
         Ok(l) => {
+            CUT_LISTS_MADE.hit();
             if let Ok(o) = l.cast::<ID3D12Object>() {
                 crate::name_object(&o, &format!("cut list {} type {}", MADE.fetch_add(1, Relaxed), ty.0));
             }
@@ -227,8 +292,11 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
 /// The game list `l` was made or reset on `alloc`: a new recording. Its earlier PC lists go to
 /// the pool; a PC list whose last run has not ended is swapped for one that has, so the new
 /// recording never waits for the card (Direct3D lets a list reset while it runs, not run twice).
-pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
+/// Returns the allocator (real) the PC list is to be reset on: ours (Tek Ev), or the game's.
+pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void, made_on: Option<usize>) -> *mut c_void {
     let mut s = crate::pre(l).sched.lock().unwrap();
+    let now = crate::real_of(l) as usize;
+    let mut old_lists: Vec<usize> = s.segs.iter().map(|g| g.list).collect();
     for g in s.segs.drain(..) {
         give_back(g.list);
     }
@@ -237,7 +305,22 @@ pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
     s.keep = Keep::default();
     s.open_queries = 0;
     s.alloc = crate::real_of(alloc) as usize;
-    let now = crate::real_of(l) as usize;
+    if let Some(o) = made_on {
+        // A list just made on our allocator `o`: its first recording.
+        s.own = o;
+        s.alloc = o;
+    } else if own_on() && now != 0 {
+        let raw = now as *mut c_void;
+        let ty = unsafe { List::from_raw_borrowed(&raw).unwrap().GetType() }.0;
+        if let Some(new) = own_allocator(ty) {
+            if s.own != 0 {
+                old_lists.push(now);
+                s.leaving = Some((ty, s.own, old_lists));
+            }
+            s.own = new;
+            s.alloc = new;
+        }
+    }
     if now != 0 && !done(now) {
         let raw = now as *mut c_void;
         let ty = unsafe { List::from_raw_borrowed(&raw).unwrap().GetType() };
@@ -252,6 +335,7 @@ pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
             SWAPS.hit();
         }
     }
+    s.alloc as *mut c_void
 }
 
 pub(crate) static SWAPS: host::Counter = host::Counter::new("gfx: list resets while their last run is on the card: recorded on another PC list (no wait)");

@@ -162,6 +162,7 @@ fn write_from(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resour
         let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
         let mut b: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut b) }.map_err(e)?;
+        mem::ledger::resource("stream: readback kit upload", b.as_ref().unwrap());
         kit.up = Some((b.unwrap(), total));
     }
     let up = kit.up.as_ref().unwrap().0.clone();
@@ -261,6 +262,7 @@ fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resourc
         let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
         let mut b: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut b) }.map_err(e)?;
+        mem::ledger::resource("stream: readback kit readback", b.as_ref().unwrap());
         kit.buf = Some((b.unwrap(), total));
     }
     let buf = kit.buf.as_ref().unwrap().0.clone();

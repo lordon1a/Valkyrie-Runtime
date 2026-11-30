@@ -240,6 +240,7 @@ pub(crate) fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize, fla
         dev.CreateHeap(&desc, &mut heap)?;
         let t1 = t.elapsed().as_secs_f64() * 1e3;
         let heap = heap.unwrap();
+        crate::ledger::heap("mem: write-only pool heaps", &heap);
         let mut res: Option<ID3D12Resource> = None;
         dev.CreatePlacedResource(&heap, 0, &buf, state, None, &mut res)?;
         let t2 = t.elapsed().as_secs_f64() * 1e3;

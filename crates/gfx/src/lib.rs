@@ -623,8 +623,10 @@ static CONFIGURE_VM: host::Counter = host::Counter::new("gfx: D3D12ConfigureVirt
 /// calls, so the device is made here. Logged and counted.
 unsafe extern "system" fn configure_virtual_memory(desc: *const u32) -> HRESULT {
     if CONFIGURE_VM.hit() == 1 && !desc.is_null() {
-        let w = unsafe { std::slice::from_raw_parts(desc, 4) };
-        host::log!("gfx: ConfigureVirtualMemoryX {w:x?}");
+        // K7 için: yapının ilk 64 byte'ı hem u32 hem u64 olarak (alanların yeri henüz bilinmiyor).
+        let w = unsafe { std::slice::from_raw_parts(desc, 16) };
+        let q = unsafe { std::slice::from_raw_parts(desc as *const u64, 8) };
+        host::log!("gfx: ConfigureVirtualMemoryX u32 {w:x?} u64 {q:x?}");
     }
     match the_device() {
         Ok(_) => S_OK,
@@ -1598,6 +1600,7 @@ unsafe extern "system" fn dev_create_queue_console(this: *mut c_void, desc: *con
 unsafe extern "system" fn dev_create_allocator(this: *mut c_void, ty: D3D12_COMMAND_LIST_TYPE, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(6, "dev_create_allocator");
     note(Kind::Allocator, riid);
+    ALLOCS_MADE.hit();
     unsafe { give(Kind::Allocator, typed::<ID3D12Device>(this).CreateCommandAllocator::<ID3D12CommandAllocator>(pcrange::list_type(ty)), out, "an allocator") }
 }
 
@@ -1618,10 +1621,17 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
     drop(seen);
     unsafe {
         let dev = typed::<ID3D12Device>(this);
-        let a = typed::<ID3D12CommandAllocator>(alloc);
+        let ty = pcrange::list_type(D3D12_COMMAND_LIST_TYPE(w[0] as i32));
+        // Tek Ev (K1): the first recording on an allocator of ours too (sched.rs, command memory).
+        let own = if sched::own_on() { sched::own_allocator(ty.0) } else { None };
+        let own_raw = own.map(|a| a as *mut c_void);
+        let a = match &own_raw {
+            Some(r) => ID3D12CommandAllocator::from_raw_borrowed(r).unwrap(),
+            None => typed::<ID3D12CommandAllocator>(alloc),
+        };
         // A pipeline still being made: none yet on the PC list (set at the first draw, `ready`).
         let p = (!real_of(pipeline).is_null()).then(|| typed::<ID3D12PipelineState>(pipeline));
-        let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, pcrange::list_type(D3D12_COMMAND_LIST_TYPE(w[0] as i32)), a, p);
+        let r: windows::core::Result<ID3D12GraphicsCommandList> = dev.CreateCommandList(0, ty, a, p);
         let hr = give(Kind::List, r, out, "a command list");
         if hr.is_ok() {
             static LISTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1629,7 +1639,7 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
                 name_object(&o, &format!("game list {} type {}", LISTS.fetch_add(1, Relaxed), w[0]));
             }
             opened(*out);
-            sched::reset(*out, alloc);
+            sched::reset(*out, alloc, own);
             set_heaps(*out);
             passes::opened(*out); // lane I2: diag pass times and indirect census
             if !pipeline.is_null() {
@@ -4899,8 +4909,11 @@ unsafe extern "system" fn queue_timestamp_frequency(this: *mut c_void, out: *mut
 
 // --- Allocator, fence, heap, resource. ------------------------------------------------------
 
+static ALLOCS_MADE: host::Counter = host::Counter::new("gfx: command allocators the game made");
+static ALLOC_RESETS: host::Counter = host::Counter::new("gfx: command allocator resets by the game (slot 8)");
 unsafe extern "system" fn allocator_reset(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(46, "allocator_reset");
+    ALLOC_RESETS.hit();
     host::frames::issuing();
     unsafe {
         let (v, r) = pc::<ID3D12CommandAllocator>(this);
@@ -5100,7 +5113,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     host::frames::issuing();
     states::reset(this);
     // A new recording: the last one's PC lists to the pool; nothing waits for the card (sched.rs).
-    unsafe { sched::reset(this, alloc) };
+    let pc_alloc = unsafe { sched::reset(this, alloc, None) };
     opened(this);
     let p = pre(this);
     p.submitted_once.store(false, Relaxed);
@@ -5135,8 +5148,9 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     }
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
-        (v.Reset)(r, real_of(alloc), real_of(pipeline))
+        (v.Reset)(r, pc_alloc, real_of(pipeline))
     };
+    unsafe { sched::after_reset(this) };
     if hr.is_ok() {
         set_heaps(this);
         passes::opened(this); // lane I2
