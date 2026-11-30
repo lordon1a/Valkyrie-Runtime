@@ -8,6 +8,7 @@
 //! - [`watch`]: oyunun kendi değişkenlerini (yükleme yüzdesi, oyuncu konumu, oyun saati) güvenli okuma.
 //! - [`run`]: `run_XXXX/` klasörü, `heartbeat.log`, çıkışta `report.json` ve `report.md`.
 
+pub mod alarm;
 pub mod frame;
 pub mod global;
 pub mod imports;

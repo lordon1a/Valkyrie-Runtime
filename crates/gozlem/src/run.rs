@@ -46,6 +46,7 @@ struct ReportJson<'a> {
     called_not_implemented: Vec<crate::imports::Called>,
     game_vars: Vec<(String, crate::watch::Reading)>,
     frame: crate::frame::Report,
+    alarm: crate::alarm::Report,
 }
 
 fn next_number(root: &Path) -> u32 {
@@ -70,6 +71,7 @@ fn beat_line(t: f64, imports: &Table, watcher: &Watcher) -> String {
         crate::sys::thread_count().map_or("?".into(), |n| n.to_string()),
         f.ram_used_mb.map_or("?".into(), |m| format!("{m:.0}")),
     );
+    line.push_str(&crate::alarm::sample());
     for (name, r) in watcher.read_all() {
         line.push_str(&format!(" {name}={r}"));
     }
@@ -83,6 +85,7 @@ impl Run {
         let dir = root.join(format!("run_{number:04}"));
         std::fs::create_dir(&dir)?;
         let started = Instant::now();
+        crate::alarm::start(dir.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let mut log = std::fs::File::create(dir.join("heartbeat.log"))?;
         let (imp, w, st) = (imports.clone(), watcher.clone(), stop.clone());
@@ -126,6 +129,7 @@ impl Run {
             called_not_implemented: self.imports.called_not_implemented(),
             game_vars: self.watcher.read_all(),
             frame: FRAMES.report(),
+            alarm: crate::alarm::report(),
         };
         let json = serde_json::to_string_pretty(&r).map_err(std::io::Error::other)?;
         std::fs::write(self.dir.join("report.json"), json)?;
@@ -175,6 +179,26 @@ fn markdown(r: &ReportJson) -> String {
         f.frames,
         r.decision,
     );
+    let p = &r.alarm.peaks;
+    s.push_str(&format!(
+        "- Tepe Bellek (dış ölçü): süreç özel={}, sistem commit={} / {}, en az boş RAM={}, kart={} / {}\n",
+        opt(p.private_mb, " MB"),
+        opt(p.commit_used_mb, " MB"),
+        opt(p.commit_limit_mb, " MB"),
+        opt(p.ram_free_min_mb, " MB"),
+        opt(p.vram_used_mb, " MB"),
+        opt(p.vram_budget_mb, " MB"),
+    ));
+    match r.alarm.events.first() {
+        Some(e) => s.push_str(&format!("- İlk Olay (kök neden adayı): t={:.1}s kare={} [{}] {}\n", e.t_s, e.frames, e.kind, e.text)),
+        None => s.push_str("- İlk Olay: yok\n"),
+    }
+    if !r.alarm.events.is_empty() {
+        s.push_str("\n## Olaylar (sırayla)\n");
+        for e in &r.alarm.events {
+            s.push_str(&format!("- t={:.1}s kare={} [{}] {}\n", e.t_s, e.frames, e.kind, e.text));
+        }
+    }
     s.push_str(&format!(
         "\n## Importlar\n- Toplam {} · IMPLEMENTED {} · STUB_SAFE {} · UNKNOWN {} · sözleşmesi bilinmeyen {} · toplam çağrı {}\n",
         r.imports.total, r.imports.implemented, r.imports.stub_safe, r.imports.unknown, r.imports.contract_unknown, r.imports.calls_total
@@ -221,6 +245,8 @@ mod tests {
         assert_eq!(j["heartbeats"].as_u64().unwrap() as usize, log.lines().count());
         assert!(log.lines().last().unwrap().ends_with(" son") && log.contains("unknown_called=1"));
         assert!(std::fs::read_to_string(dir.join("report.md")).unwrap().contains("| 1 | Unknown | a.dll | F | 0x5 |"));
+        let md = std::fs::read_to_string(dir.join("report.md")).unwrap();
+        assert!(md.contains("- Tepe Bellek (dış ölçü): süreç özel=") && md.contains("- İlk Olay"), "{md}");
         let b = Run::start(&root, meta, imports, watcher, Duration::from_millis(30)).unwrap();
         assert_eq!(b.number, 2);
         b.finish("test", "BELİRLENMEDİ").unwrap();

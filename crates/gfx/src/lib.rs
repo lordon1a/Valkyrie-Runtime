@@ -129,6 +129,12 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
     if bad {
         DEBUG_ERRORS.hit();
+        // The first error of each id is an event at once (gozlem): the first cause, before its effects.
+        static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+        let first = { let mut v = SEEN.lock().unwrap_or_else(|e| e.into_inner()); (!v.contains(&id.0)).then(|| v.push(id.0)).is_some() };
+        if first {
+            gozlem::alarm::event("D3D HATA", &format!("{}: {}", id.0, text.chars().take(200).collect::<String>()));
+        }
         LAST_DEBUG_ERROR.with(|e| *e.borrow_mut() = format!("{}: {text}", id.0));
         #[cfg(test)]
         states::ERROR_TEXTS.lock().unwrap().push(format!("{}: {text}", id.0));
@@ -4945,7 +4951,14 @@ unsafe extern "system" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
                     // The game takes this value as device removed and traps (gate5j: no Direct3D
                     // message came with it), so say which it is: a removal, with the reason, or
                     // a signal of all ones (reason Ok).
-                    host::log!("gfx: a fence the game reads (slot 12) completed at all ones: device removal reason {:?}", device().map(|d| unsafe { d.GetDeviceRemovedReason() }));
+                    let reason = device().map(|d| unsafe { d.GetDeviceRemovedReason() });
+                    host::log!("gfx: a fence the game reads (slot 12) completed at all ones: device removal reason {reason:?}");
+                    static TOLD: std::sync::Once = std::sync::Once::new();
+                    TOLD.call_once(|| {
+                        let why = match &reason { Some(Err(e)) => format!("{:#010x}", e.code().0), Some(Ok(())) => "kaldırılmadı (sinyal tüm birler)".into(), None => "aygıt yok".into() };
+                        gozlem::alarm::event("GPU KAYBI", &format!("kart düştü: {why}; oyun bunu slot 12 çitinde görüp kendi tuzağına gider"));
+                        host::set_exit_reason(&format!("GPU KAYBI {why} (oyunun int3 tuzağı bunun sonucu)"));
+                    });
                     // A removal the debug layer did not announce (gate5p: DEVICE_HUNG at the first world
                     // frame): the card's own record of what it was executing, once.
                     static REPORTED: std::sync::Once = std::sync::Once::new();

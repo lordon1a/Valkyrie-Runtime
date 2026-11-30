@@ -125,6 +125,7 @@ impl Pages {
             Ok(h) => h,
             Err(e) => {
                 host::log!("mem: XMemAllocatePhysicalPages: a section of {} MiB refused by Windows: {e}", bytes >> 20);
+                gozlem::alarm::event("BELLEK", &format!("Windows {} MiB bölümü reddetti: {e}", bytes >> 20));
                 self.free.insert(first, count);
                 return None;
             }

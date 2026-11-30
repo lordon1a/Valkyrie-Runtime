@@ -364,7 +364,9 @@ unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
     let (code, at, n) = (rd::<u32>(rec), rd::<usize>(rec + 0x10), rd::<u32>(rec + 0x18));
     let mut ctx = CONTEXT;
     let how = if WHY.load(Ordering::Relaxed) == 1 { "first chance" } else { "nobody handled it" };
-    crate::set_exit_reason(&format!("CRASH {} ({code:#010x}) at {}", code_name(code), place(at)));
+    let why = format!("CRASH {} ({code:#010x}) at {}", code_name(code), place(at));
+    gozlem::alarm::event("ÇÖKME", &why);
+    crate::set_exit_reason(&why);
     log!("CRASH {} ({code:#010x}) at {} on thread {} ({how})", code_name(code), place(at), WHO.load(Ordering::Relaxed));
     if let Some(l) = crate::listen::label_at(at) {
         log!("  the game rejected our answer: {l}");

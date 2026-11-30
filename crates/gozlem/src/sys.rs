@@ -5,7 +5,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 
 /// Sürecin çalışma kümesi (working set), byte.
@@ -14,6 +15,32 @@ pub fn ram_used_bytes() -> Option<u64> {
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     (ok != 0).then_some(c.WorkingSetSize as u64)
+}
+
+/// Sürecin özel belleği (commit edilmiş, paylaşılmayan), byte. Görev yöneticisindeki "commit".
+pub fn private_bytes() -> Option<u64> {
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), c.cb) };
+    (ok != 0).then_some(c.PrivateUsage as u64)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SystemMemory {
+    pub commit_used: u64,
+    pub commit_limit: u64,
+    pub ram_free: u64,
+}
+
+/// Sistem geneli: commit (RAM + disk belleği) kullanımı ve sınırı, boş fiziksel RAM; byte.
+pub fn system_memory() -> Option<SystemMemory> {
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(SystemMemory {
+        commit_used: m.ullTotalPageFile - m.ullAvailPageFile,
+        commit_limit: m.ullTotalPageFile,
+        ram_free: m.ullAvailPhys,
+    })
 }
 
 /// Bu süreçteki thread sayısı.
@@ -52,6 +79,9 @@ mod tests {
     fn process_facts() {
         assert!(super::ram_used_bytes().unwrap() > 0);
         assert!(super::thread_count().unwrap() >= 1);
+        assert!(super::private_bytes().unwrap() > 0);
+        let m = super::system_memory().unwrap();
+        assert!(m.commit_limit >= m.commit_used && m.ram_free > 0);
         let v: u32 = 0xDEADBEEF;
         let mut b = [0u8; 4];
         assert!(super::read(&v as *const u32 as u64, &mut b));

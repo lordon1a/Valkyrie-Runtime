@@ -388,6 +388,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     };
     if base == 0 {
         host::log!("mem: XMemVirtualAlloc: {} MiB {} refused by Windows: {:?}, from {from:#x}", size >> 20, c.what, unsafe { GetLastError() });
+        gozlem::alarm::event("BELLEK", &format!("XMemVirtualAlloc {} MiB {} reddedildi", size >> 20, c.what));
         return 0;
     }
     host::log!("mem: {} {} MiB at {base:#x}: kind {}, {:?} (type {ty:#x} flags {flags:#x} protect {protect:#x}) from {from:#x}", c.what, size >> 20, c.kind as u8, c.home);

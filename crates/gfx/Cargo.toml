@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 host.workspace = true
+gozlem.workspace = true
 mem.workspace = true
 shader.workspace = true
 # The conversion engine, for a program the offline cache lacks (engine.rs: translated on the

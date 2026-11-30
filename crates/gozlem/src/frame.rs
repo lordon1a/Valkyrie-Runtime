@@ -136,6 +136,7 @@ impl Frames {
         self.vram_used.store(used, Relaxed);
         self.vram_budget.store(budget, Relaxed);
         self.vram_seen.store(true, Relaxed);
+        crate::alarm::set_vram(used, budget);
     }
 
     /// Kareyi kapatır. İlk çağrı yalnız saati başlatır (öncesi bir kare değildir).
