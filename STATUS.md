@@ -269,3 +269,13 @@ Kanıtlı:
 - A/B (Enter düzgün, 130 s): taban 0209 yazma-birleşik 6.07 GB, VICTORY_OWN_ALLOC=1 0212 5.84 GB (10,559 ayırıcı tekrar kullanıldı). Kendi ayırıcı havuzu bu belleği küçültmüyor -> ayırıcı başına tutulan komut belleği ana sahip DEĞİL.
 - 64-256 MB'lık yazma-birleşik ayırmalar 64 s'de 640 MB, 130 s'de ~2.1 GB (33 ayırma): büyüyen kısım bu.
 Tahmin: büyüyen 64-256 MB yazma-birleşik bloklar sürücünün kendi kopyalama/yerleşim (residency, sayfa tablosu güncelleme, UpdateTileMappings) halkaları; doğrulanmadı.
+
+## 01.12 02:35 — Kanca: commit'i büyüten sürücü çağrıları (izle.rs genel D3DKMT kancası)
+Kanıtlı:
+- Bütün NtGdiDdDDI* kancalanınca oyun ilk kareden önce takıldı (yr-1201-0221). Yalnız bellek çağrılarına daraltıldı, takılmadı (0226, 0231).
+- yr-1201-0226/0231 (150 s): commit artışının ~5.2 GB'ı D3DKMTCreateAllocation içinde, yığında ne bizim ne oyunun kodu var:
+  D3D12Core+0x12a21 <- D3D12Core+0x47869 <- nvwgf2umx (10+ çerçeve). 47-50 çağrı x ~63 MB = 2.9-3.1 GB, 223-227 çağrı x ~9 MB = 2.0 GB.
+  Yani NVIDIA sürücüsü kendi thread'inde, D3D12 ayırma geri çağrısıyla büyük bloklar açıyor (yazma-birleşik büyümesiyle aynı boylar).
+- Bizim yolumuzdan gelen commit artışı küçük: OpenExistingHeapFromAddress (mem::homes) ~120 MB, gfx::sched::run -> ExecuteCommandLists 193 MB, stream pencere UpdateGpuVirtualAddress ~220 MB.
+- Donma sürüyor: 0231'de 143. saniyede kare süresi 4.7 s.
+Tahmin (doğrulanmadı): sürücünün gönderim (pushbuffer/DMA) belleği; kart sayfalamadan dolayı geride kalınca biten iş geri dönmüyor, sürücü yeni blok açıyor -> büyüme donmanın SONUCU olabilir, sebebi değil. Ayırt etmek için büyük ayırmaların zamanı kart gecikmesiyle yan yana konmalı.
