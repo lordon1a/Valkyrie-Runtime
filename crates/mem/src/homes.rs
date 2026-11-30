@@ -484,18 +484,39 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 return None;
             }
             let (sec, off, left) = crate::state().pages.view_at(va)?;
-            let (handle, pages) = {
+            let (handle, pages, own, info) = {
                 let mut s = crate::state();
                 // Tek Ev: a reserved section is committed whole before the card opens it.
                 if !s.pages.commit_all(sec) {
                     return None;
                 }
-                (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
+                // Sızıntı düzeltmesi (30.11): OpenExistingHeapFromFileMapping ile açılan bölüm süreç
+                // bitince kernelde kalıyordu (~0,9 GB/koşu). Varsayılan: aynı bölümün sayfaları mem'in
+                // kendi tam görünümü üzerinden adresle açılır (kopya yok, sayfa izleme yok).
+                // VICTORY_SECTION_OPEN=mapping eski yol.
+                let own = if section_by_address() { s.pages.own_view(sec) } else { None };
+                (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?, own, s.pages.section_info(sec))
             };
-            let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev, "bölüm (placeholder/parça)")?;
+            let known = OPENED_HEAPS.lock().unwrap().as_ref().is_some_and(|h| h.sections.contains_key(&sec));
+            if let Some((flags, live, views, mapped)) = info.filter(|_| !known) {
+                if SECTION_INFO.hit() <= 8 {
+                    host::log!("mem: kart için açılan bölüm {sec}: {} MiB, bayraklar {flags:#x}, canlı sayfa {live}, oyun görünümü {views}, eşlendi {mapped}, yol {}", (pages * crate::PAGE as u64) >> 20, if own.is_some() { "adres (kendi görünüm)" } else { "dosya eşlemesi" });
+                }
+            }
+            let r = match own {
+                Some(base) => opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(base as _) }, pages * crate::PAGE as u64, &dev, "bölüm (placeholder/parça), adresle")?,
+                None => opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev, "bölüm (placeholder/parça)")?,
+            };
             Some(at(&r, off, left as u64, pc_class(va)))
         }
     }
+}
+
+static SECTION_INFO: host::Counter = host::Counter::new("mem: sections opened for the card (named in the log, first 8)");
+
+fn section_by_address() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SECTION_OPEN").as_deref() != Ok("mapping"))
 }
 
 static TEXTURE_UNDER_BUFFER: host::Counter = host::Counter::new("mem: buffers asked at an address inside a texture's home (answered with the memory under it, not the texture)");

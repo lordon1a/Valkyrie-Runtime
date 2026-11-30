@@ -94,3 +94,12 @@ Kanıtlı (siyah ekran):
 - TEK_EV=0: siyah (etkisiz). D3D_DEBUG=1: siyah (etkisiz). X şu an sızıntı yüzünden açılışta havuzu alamıyor (yeniden başlatma gerek).
 Tahmin: S'te oyunun kendi ölçekleyicisi (FSR kapalı → tür 6) ya da sahne yüzeyine yazan geçiş bizde yazılmıyor; düzlem yüzeylerini kimin yazdığı ölçülmeli.
 Sıradaki: düzlem 0 yüzeyine yazan liste/geçiş sayacı; sızıntı için bölüm heap'ini dosya eşlemesi yerine başka evle açmak.
+
+## 30.11 11:40 — Sızıntı kapandı: bölüm heap'i adresle açılıyor
+Kanıtlı:
+- Kart için açılan iki bölüm (XMemAllocatePhysicalPages, bayrak 0x280): bölüm 1 = 710 MiB (11360 sayfa, 1 oyun görünümü; Series S'te X boyuna çektiğimiz hedef/derinlik bütçesi), bölüm 2 = 185 MiB (2960 sayfa, 5 oyun görünümü: takma ad var). İkisi de oyunun işlemci adres alanına eşli.
+- Süreç kapanınca tüm tutamaçları Windows kapatıyor; sızıntı tutamaç/görünüm değil, OpenExistingHeapFromFileMapping'in kernel referansı.
+- Düzeltme (homes.rs, düğmeli): aynı bölüm, mem'in bölümün tamamını gören kendi görünümü üzerinden OpenExistingHeapFromAddress ile açılır. Aynı fiziksel sayfalar; kopya ve sayfa izleme yok. VICTORY_SECTION_OPEN=mapping eski yol.
+- İki 30 sn Series S koşusu: sahipsiz commit −39 MB ve −20 MB (önce +842..+896). Evsiz GPU adresi 86 = normal koşularla aynı (düğme kapalıyken 864). Tepe süreç belleği 9,85 / 9,75 GB.
+- İkinci koşu 20 sn'de PC KORUMA ile kapandı: önceki koşulardan kalan 13,6 GB sahipsiz commit (yeniden başlatmayla gider).
+Sıradaki: yeniden başlatma; Series S siyah ekran ve Series X karşılaştırması.

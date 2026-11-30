@@ -340,6 +340,19 @@ impl Pages {
         self.commit(id, 0, pages as usize * PAGE, own)
     }
 
+    /// mem's own view of the whole section (made if needed): its base, for opening the section's
+    /// pages as a heap by address (sızıntı düzeltmesi, 30.11).
+    pub(crate) fn own_view(&mut self, id: usize) -> Option<usize> {
+        let first = self.sections.get(id)?.as_ref()?.first;
+        self.page_bytes(first << 4)?;
+        self.sections[id].as_ref().map(|s| s.own)
+    }
+
+    /// Teşhis: (bayraklar, canlı sayfa, görünüm sayısı, oyunun eşlediği mi).
+    pub(crate) fn section_info(&self, id: usize) -> Option<(u64, u64, u64, bool)> {
+        self.sections.get(id)?.as_ref().map(|s| (s.flags, s.live, s.views, s.mapped))
+    }
+
     pub(crate) fn section_pages(&self, id: usize) -> Option<u64> {
         self.sections.get(id)?.as_ref().map(|s| s.pages)
     }
