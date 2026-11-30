@@ -183,3 +183,11 @@ Kanıtlı:
 - run_0102 (VICTORY_LOADER_WORD=follow, tek değişken): 320 s'nin tamamı ayakta. Kare 2700-3600 siyah ekran + sağ altta yükleme simgesi (ikinci yükleme evresi). Yükleyici ilerliyor (gerekli nesne sayıları değişiyor), kelime 89 kez "sığmıyor" diye tutuldu. Kart tepe 7.653 MB, 248 s'de bütçe aşımı olayı ama çökme yok.
 - Son saniyelerde kare medyanı 66 ms, kart 1,9 ms; bizim gfx katmanı kare başına 175 ms (yükleme sırasında darboğaz bizim CPU tarafı).
 Sıradaki: aynı ayarla 600 s.
+
+## 30.11 17:55 — run_0103 (follow, 600 s hedef)
+Kanıtlı:
+- 498 s yaşadı, çökme yok; TAKILMA ile kesildi: kare 5874'te durdu, oyun thread'leri semaforda bekliyor (exe+0x166245a semaforları), GPU kaybı yok.
+- Kare 3600/4500/5400: yükleme görseli geri geldi (ikinci yükleme ekranı), 3D dünya yok.
+- Yükleyici 395 s'de gerçekten çalışmaya başladı (asked_new 0→238, steps 13), 480 s civarında ilerleme durdu ("paused 1").
+- Tepe: süreç özel 18.4 GB, commit 33.1/57 GB, en az boş RAM 92 MB, kart 7488/7249 MB.
+Kanıtsız: takılmanın sebebi RAM/VRAM baskısı mı, yükleyicinin beklediği bir iş mi.
