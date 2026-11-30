@@ -1,0 +1,12 @@
+[package]
+name = "host"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gozlem.workspace = true
+
+[[example]]
+name = "testdll"
+crate-type = ["cdylib"]

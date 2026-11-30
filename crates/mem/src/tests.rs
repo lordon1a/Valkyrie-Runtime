@@ -1,0 +1,940 @@
+//! The mechanics on this processor: placeholders, section views, aliasing, partial unmaps.
+
+use super::*;
+
+fn va(size: usize, ty: u32, flags: u64, protect: u32) -> usize {
+    virtual_alloc(0, size, ty, flags, protect)
+}
+
+fn pages(n: u64) -> Vec<u64> {
+    let mut c = n;
+    let mut v = vec![0u64; n as usize];
+    assert_eq!(unsafe { allocate_physical_pages(0x280, &mut c, v.as_mut_ptr()) }, 1);
+    assert_eq!(c, n);
+    v
+}
+
+fn map(at: usize, p: &[u64]) -> usize {
+    unsafe { map_physical_pages(at, p.len() as u64, p.as_ptr()) }
+}
+
+#[test]
+fn page_numbers_fit_the_games_field() {
+    let _serial = crate::serial();
+    let p = pages(4);
+    for &x in &p {
+        assert!(x != 0 && x & 0xf == 0 && x & !0x1fffff0 == 0, "{x:#x}");
+    }
+}
+
+#[test]
+fn one_page_shows_at_every_address_it_is_mapped_at() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let b = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let p = pages(2);
+    assert_eq!(map(a + PAGE, &p[..1]), a + PAGE);
+    assert_eq!(map(b + 3 * PAGE, &p[..1]), b + 3 * PAGE);
+    unsafe {
+        *((a + PAGE + 8) as *mut u32) = 0xfeed;
+        assert_eq!(*((b + 3 * PAGE + 8) as *const u32), 0xfeed);
+    }
+    assert_eq!(page_at(a + PAGE + 100), page_of(p[0]).map(|(s, o)| (s, o + 100)));
+    assert_eq!(page_at(a), None);
+    assert_eq!(region_at(a).unwrap().kind, Kind::PerFrame);
+}
+
+#[test]
+fn a_partial_unmap_keeps_the_rest() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(8);
+    assert_eq!(map(a, &p), a);
+    for i in 0..8 {
+        unsafe { *((a + i * PAGE) as *mut usize) = i + 1 };
+    }
+    unsafe { map_physical_pages(a + 3 * PAGE, 2, std::ptr::null()) };
+    assert_eq!(page_at(a + 3 * PAGE), None);
+    assert_eq!(page_at(a + 4 * PAGE), None);
+    for i in [0, 1, 2, 5, 6, 7] {
+        assert_eq!(unsafe { *((a + i * PAGE) as *const usize) }, i + 1, "page {i}");
+    }
+    // Map over the hole and over a kept page: the new page replaces the old one.
+    assert_eq!(map(a + 4 * PAGE, &p[..2]), a + 4 * PAGE);
+    assert_eq!(unsafe { *((a + 5 * PAGE) as *const usize) }, 2);
+    assert_eq!(unsafe { *((a + 4 * PAGE) as *const usize) }, 1);
+}
+
+#[test]
+fn scatter_maps_and_zero_unmaps() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(3);
+    let vas = [a as u64, (a + 5 * PAGE) as u64, (a + 2 * PAGE) as u64];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 3, p.as_ptr()) }, 1);
+    assert_eq!(page_at(a + 5 * PAGE).map(|x| x.1), page_of(p[1]).map(|x| x.1));
+    let none = [0u64, p[2], 0];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 3, none.as_ptr()) }, 1);
+    assert_eq!(page_at(a), None);
+    assert!(page_at(a + 5 * PAGE).is_some());
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 3, std::ptr::null()) }, 1);
+    assert_eq!(page_at(a + 5 * PAGE), None);
+}
+
+/// Contract 1.3 (X-73): the same address twice in one scatter: the later page wins.
+#[test]
+fn a_scatter_naming_one_address_twice_keeps_the_later_page() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(2);
+    let vas = [a as u64, a as u64];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas.as_ptr(), 2, p.as_ptr()) }, 1);
+    assert_eq!(page_at(a), page_of(p[1]));
+}
+
+/// Contracts 1.9 and 5.3 (X-555, B-01.16): every region starts and ends on 64 KiB; the graphics
+/// heap (flag bit 2) lies below 4 GiB.
+#[test]
+fn regions_are_64_kib_aligned_and_the_graphics_heap_is_below_4_gib() {
+    let _serial = crate::serial();
+    for (ty, flags, protect) in [(0x20402000, 0x21, 0x4), (0x20402000, 0x23, 0x2004), (0x20003000, 0x183, 0x22004), (0x20403000, 0x181, 0x4)] {
+        let a = va(0x30000, ty, flags, protect);
+        let r = region_at(a).unwrap();
+        assert!(a % (64 << 10) == 0 && r.size % (64 << 10) == 0, "{a:#x} {:#x}", r.size);
+    }
+    let gh = va(4 << 20, 0x42000, 0x7, 0x1);
+    assert!(gh != 0 && gh + (4 << 20) <= 1 << 32, "{gh:#x}");
+}
+
+/// Contracts 2.9 and 5.11: freed physical pages leave the count; new pages read zero.
+#[test]
+fn freed_physical_pages_leave_the_count_and_new_pages_are_zero() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let before = state().pages.allocated();
+    let p = pages(2);
+    assert_eq!(state().pages.allocated(), before + 2);
+    assert_eq!(map(a, &p), a);
+    assert!(unsafe { std::slice::from_raw_parts(a as *const u64, 2 * PAGE / 8) }.iter().all(|&x| x == 0), "new pages are zero");
+    unsafe { *(a as *mut u64) = 7 };
+    unsafe { map_physical_pages(a, 2, std::ptr::null()) };
+    assert_eq!(unsafe { free_physical_pages(2, p.as_ptr()) }, 1);
+    assert_eq!(state().pages.allocated(), before);
+    // The numbers come back; the bytes do not.
+    let q = pages(2);
+    assert_eq!(map(a, &q), a);
+    assert_eq!(unsafe { *(a as *const u64) }, 0, "a page given again is zero");
+    unsafe { map_physical_pages(a, 2, std::ptr::null()) };
+    assert_eq!(unsafe { free_physical_pages(2, q.as_ptr()) }, 1);
+}
+
+/// The first-use contract checks name a broken contract: a scatter off a 64 KiB page, into no
+/// region, with a page that is not ours; each counted under its row, the call still answered.
+#[test]
+fn a_map_that_breaks_its_contract_is_named() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let before = |r| contract::mismatches(r);
+    let (b19, b11r, b11p) = (before("1.9 a map on a 64 KiB page"), before("1.1 a map inside a region of ours"), before("1.1 a page of ours"));
+    // A clean map: nothing named.
+    let p = pages(1);
+    assert_eq!(map(a, &p), a);
+    assert_eq!((before("1.9 a map on a 64 KiB page"), before("1.1 a page of ours")), (b19, b11p));
+    // Off its page, in no region, a stranger page: each named once (each from its own call site).
+    let off = [(a + 8) as u64];
+    let _ = unsafe { map_physical_pages_scatter(off.as_ptr(), 1, std::ptr::null()) };
+    assert_eq!(before("1.9 a map on a 64 KiB page"), b19 + 1);
+    let nowhere = [0x10000u64];
+    let _ = unsafe { map_physical_pages_scatter(nowhere.as_ptr(), 1, std::ptr::null()) };
+    assert_eq!(before("1.1 a map inside a region of ours"), b11r + 1);
+    let here = [(a + PAGE) as u64];
+    let stranger = [0x1fff_fff0u64];
+    let _ = unsafe { map_physical_pages_scatter(here.as_ptr(), 1, stranger.as_ptr()) };
+    assert_eq!(before("1.1 a page of ours"), b11p + 1);
+    unsafe { map_physical_pages(a, 1, std::ptr::null()) };
+}
+
+#[test]
+fn listeners_hear_maps_and_unmaps() {
+    let _serial = crate::serial();
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    // This test's own page frame (section, offset): the listener list is global, so only events
+    // of this test's address and frame count.
+    static FRAME: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+    fn heard(e: &MapEvent) {
+        let ours = match *e {
+            MapEvent::Mapped { va, section, offset, .. } => va == AT.load(Ordering::Relaxed) && *FRAME.lock().unwrap() == Some((section, offset)),
+            MapEvent::Unmapped { va, .. } => va == AT.load(Ordering::Relaxed),
+        };
+        if ours {
+            SEEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let a = va(1 << 20, 0x20402000, 0x3, 0x801);
+    let p = pages(1);
+    *FRAME.lock().unwrap() = page_of(p[0]);
+    AT.store(a, Ordering::Relaxed);
+    on_map(heard);
+    assert!(map_pages(a, &p));
+    unmap_pages(a, 1);
+    assert_eq!(SEEN.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn the_graphics_heap_sits_below_4_gib_in_parts() {
+    let _serial = crate::serial();
+    let gh = va(8 << 20, 0x42000, 0x7, 0x1);
+    assert!(gh != 0 && gh + (8 << 20) <= 1 << 32, "{gh:#x}");
+    unsafe {
+        VirtualFree(gh as _, 2 << 20, pages::SPLIT).unwrap();
+    }
+    assert_eq!(virtual_alloc(gh, 2 << 20, 0x20406000, 0x27, 0x8404), gh);
+    assert_eq!(virtual_alloc(gh + (2 << 20), 6 << 20, 0x20406000, 0x27, 0x2404), gh + (2 << 20));
+    let p = pages(128);
+    assert_eq!(map(gh + (2 << 20), &p[32..]), gh + (2 << 20));
+    assert_eq!(map(gh, &p[..32]), gh);
+    assert_eq!(region_at(gh).unwrap().home, Home::Part);
+    // The game's teardown: unmap, free the pages, release each part's base.
+    unsafe {
+        map_physical_pages(gh + (2 << 20), 96, std::ptr::null());
+        map_physical_pages(gh, 32, std::ptr::null());
+        free_physical_pages(128, p.as_ptr());
+        // On the card (a device attached by another test) the heap is a card mapping, which
+        // VirtualFree cannot release; the game does not check this result either (X-551).
+        let _ = VirtualFree(gh as _, 0, MEM_RELEASE);
+        let _ = VirtualFree((gh + (2 << 20)) as _, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn the_memory_questions_get_this_pcs_figures() {
+    let _serial = crate::serial();
+    // The game's buffer: 0x78 zeroed bytes (X-422), read by the kit's offsets.
+    assert_eq!(std::mem::size_of::<crate::WorkingSet>(), 0x78);
+    let mut s = [0u64; 15];
+    assert_eq!(unsafe { working_set_statistics(0x2000000a, s.as_mut_ptr()) }, 1);
+    let dword = |o: usize| (s[o / 8] >> (8 * (o % 8))) as u32;
+    // Title (B-01.7): limit minus used above 100 MiB.
+    assert!(s[0] > 1 << 30 && s[1] <= s[0] && s[0] - s[1] > 100 << 20);
+    // Tools 0 of 0 (+0x10, +0x18): the transfer FUN_142215fd0 asks is 0 bytes.
+    assert_eq!((s[2], s[3]), (0, 0));
+    // Kernel pool (+0x48 used, +0x4c limit): headroom of 16 MiB or more.
+    assert!(dword(0x4c) - dword(0x48) >= 16 << 20, "{:#x} {:#x}", dword(0x48), dword(0x4c));
+    // The peak (+0x58) is at least the use.
+    assert!(s[0x58 / 8] >= s[1]);
+    assert_eq!(is_tools_mem_available(), 1);
+    assert_eq!(transfer_memory(1, 1 << 20), 1);
+}
+
+#[test]
+fn alloc_goes_to_default_then_through_the_hooks() {
+    let _serial = crate::serial();
+    let p = unsafe { alloc(0x80, 0) };
+    assert!(!p.is_null());
+    unsafe { free(p, 0) };
+    assert_eq!(exports().iter().filter(|e| e.dll == "xmem.dll").count(), 13);
+    // Handed down: the title's hooks answer, with the size and attributes as asked.
+    static SEEN: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+    unsafe extern "system" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
+        SEEN[0].store(size, Ordering::Relaxed);
+        SEEN[1].store(attrs as usize, Ordering::Relaxed);
+        0x5000_0000 as *mut c_void
+    }
+    unsafe extern "system" fn hook_free(p: *mut c_void, _: u64) {
+        SEEN[2].store(p as usize, Ordering::Relaxed);
+    }
+    set_allocation_hooks(hook_alloc as AllocFn as usize, hook_free as FreeFn as usize);
+    assert_eq!(xmem_alloc(0x4000, 0xf0814000) as usize, 0x5000_0000);
+    xmem_free(0x6000_0000 as *mut c_void, 0);
+    set_allocation_hooks(0, 0);
+    assert_eq!([SEEN[0].load(Ordering::Relaxed), SEEN[1].load(Ordering::Relaxed), SEEN[2].load(Ordering::Relaxed)], [0x4000, 0xf0814000, 0x6000_0000]);
+}
+
+/// Both PC-memory homes (the slow form) open as Direct3D 12 heaps, on the software renderer.
+#[test]
+fn commits_and_sections_open_as_d3d12_heaps() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device3 = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device3> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    let h: ID3D12Heap = unsafe { dev.OpenExistingHeapFromAddress(c as _) }.expect("coherent commit as a heap");
+    assert!(unsafe { h.GetDesc() }.SizeInBytes >= 4 << 20);
+    let p = pages(16);
+    let (sec, _) = page_of(p[0]).unwrap();
+    let (handle, _) = section(sec).unwrap();
+    let h: ID3D12Heap = unsafe { dev.OpenExistingHeapFromFileMapping(handle) }.expect("page section as a heap");
+    assert_eq!(unsafe { h.GetDesc() }.SizeInBytes, 16 * PAGE as u64);
+}
+
+/// The card reads a game address's bytes at the address `home` gives: a commit opened as a heap
+/// and a page in a placeholder, each copied on WARP into a read-back buffer and compared.
+#[test]
+fn the_card_reads_game_addresses_at_their_homes() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    attach_device(&dev);
+
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let p = pages(4);
+    assert_eq!(map(ph + 2 * PAGE, &p[1..2]), ph + 2 * PAGE);
+    // A graphics heap: two parts mapped from one page set in an order of their own (the second
+    // part first); its pages are laid out by address, so one buffer holds both at the game's offsets.
+    let gh = va(4 << 20, 0x42000, 0x7, 0x1);
+    unsafe { VirtualFree(gh as _, 1 << 20, pages::SPLIT).unwrap() };
+    assert_eq!(virtual_alloc(gh, 1 << 20, 0x20406000, 0x27, 0x8404), gh);
+    assert_eq!(virtual_alloc(gh + (1 << 20), 3 << 20, 0x20406000, 0x27, 0x2404), gh + (1 << 20));
+    let gp = pages(64);
+    assert_eq!(map(gh + (1 << 20), &gp[..48]), gh + (1 << 20));
+    assert_eq!(map(gh, &gp[48..]), gh);
+    let cases = [c + 0x1230, ph + 2 * PAGE + 0x40, gh + 0x100, gh + (1 << 20) + 0x200];
+    for (i, &at) in cases.iter().enumerate() {
+        unsafe { *(at as *mut u64) = 0x1111_0000 + i as u64 };
+    }
+    assert_eq!(home((ph + PAGE) as u64).map(|h| h.gpu), None, "an unmapped page has no home");
+    let (a, b) = (home(gh as u64).unwrap(), home((gh + (1 << 20)) as u64).unwrap());
+    assert_eq!(a.resource, b.resource, "one buffer over the graphics heap");
+    // A heap this small may be placed elsewhere by the driver (WARP: under 32 MiB), which counts
+    // as refused; the full move is `resources::probe::warp_graphics_heap_on_card`.
+    assert!(resources::on_card(gh, 4 << 20) || resources::graphics_heap_refused() > 0, "moved at its first map, or the refusal counted");
+    assert!(card::FENCES.get() > 0, "the move raised a fence (the counter the PC-memory form holds at 0)");
+    assert!(resource_spans(gh as u64, 4 << 20).is_none(), "one home: not split");
+    assert_eq!((b.offset - a.offset, a.contiguous), (1 << 20, 4 << 20), "at the game's offsets, contiguous to its end");
+    // A streamed texture's home over the placeholder's page (PC layout on the card): a copy of the
+    // game's bytes there reads the page under it (home_covering, gfx's list slot 62).
+    let tdesc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let mut t: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut t) }.unwrap();
+    set_home(ph + 2 * PAGE, PAGE, &t.unwrap(), 0);
+    assert!(!home(cases[1] as u64).unwrap().is_buffer(), "the texture is the home at its address");
+
+    unsafe {
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &rb_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut rb,
+        )
+        .unwrap();
+        let rb = rb.unwrap();
+        for (i, &at) in cases.iter().enumerate() {
+            let h = home_covering(at as u64, 8, Access::Read).unwrap_or_else(|| panic!("no home for case {i}"));
+            assert_eq!(h.gpu, h.resource.GetGPUVirtualAddress() + h.offset);
+            if i != 1 {
+                assert_eq!(gpu_address(at as u64), Some(h.gpu));
+            }
+            assert!(h.contiguous >= 8);
+            l.CopyBufferRegion(&rb, (i * 8) as u64, &h.resource, h.offset, 8);
+        }
+        l.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q.Signal(&f, 1).unwrap();
+        let e = CreateEventW(None, false, false, None).unwrap();
+        f.SetEventOnCompletion(1, e).unwrap();
+        WaitForSingleObject(e, INFINITE);
+        let mut out = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut out)).unwrap();
+        let got = std::slice::from_raw_parts(out as *const u64, 4);
+        assert_eq!(got, &[0x1111_0000, 0x1111_0001, 0x1111_0002, 0x1111_0003]);
+    }
+    clear_home(ph + 2 * PAGE, PAGE);
+}
+
+#[test]
+fn the_memory_line_counts_by_kind() {
+    let _serial = crate::serial();
+    let before = figures();
+    let coherent = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    assert_eq!(region_at(coherent).unwrap().kind, Kind::CardResults);
+    let window = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let p = pages(3);
+    assert_eq!(map(window, &p[..2]), window);
+    // A section counts whole under the kind of the region it shows in (its third page too).
+    let after = figures();
+    assert!(after.pc[2] >= before.pc[2] + (4 << 20), "coherent pool");
+    // Only this test's window, so other tests' pages running beside it do not count.
+    let (by, _) = state().pages.bytes_by_kind(|v| (v >= window && v < window + (1 << 20)).then_some(4));
+    assert_eq!(by, [0, 0, 0, 3 * PAGE], "processor-only pages: the section shows in its window");
+    let info = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO { Budget: 9300 << 20, CurrentUsage: 5000 << 20, ..Default::default() };
+    let f = Figures { pc: [1 << 30, 0, 0, 0], pages_nowhere: 0, pool: (2200 << 20, true), pieces: 64 << 20, ring: 64 << 20 };
+    let l = budget::line(&f, 1000 << 20, 300 << 20, &info, Some((6000 << 20, 6236 << 20, 4000 << 20)));
+    assert!(l.contains("card copies 1000 MB") && l.contains("2 per-frame PC 0 MB, card 2328 MB"), "{l}");
+    assert!(l.contains("card 5000 of 9300 MB budget, 1672 MB of it in none of mem's homes"), "{l}");
+    assert!(l.contains("loader word 6000 MB (game's 6236, loader's total 4000)"), "{l}");
+}
+
+/// A card-only commit: no slow-form home before its resource, and the resource goes to the card.
+#[test]
+fn card_only_commit_homes_on_the_card() {
+    let _serial = crate::serial();
+    let c = va(4 << 20, 0x20003000, 0x283, 0x2004);
+    assert!(home(c as u64).is_none(), "no PC-memory home for a card-only commit");
+    let flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    assert!(matches!(resources::resource_made(c as u64, 4 << 20, flags), resources::ResourceHome::Card));
+}
+
+/// A buffer the card writes in the placeholder area stays a window of the area, so the game's view
+/// past its own length (X-703) lies in memory the card can view, and its release leaves the area's
+/// home; a texture the card writes there gets a card heap of its own.
+#[test]
+fn a_card_written_placeholder_buffer_is_a_window_of_the_area() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::*};
+    attach_device(&unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    });
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(ph, &pages(2)), ph);
+    assert!(!matches!(resources::buffer_made(ph as u64, 80, uav), resources::ResourceHome::Card), "a buffer: not a card heap of its own size");
+    let w = home((ph + 80) as u64).expect("past the buffer's end: the area's home");
+    assert!(w.is_buffer() && w.contiguous >= 8);
+    resources::resource_released(ph as u64);
+    assert!(home((ph + 80) as u64).is_some(), "the buffer's release leaves the area's home");
+    assert!(matches!(resources::resource_made((ph + PAGE) as u64, PAGE as u64, uav), resources::ResourceHome::Card), "a texture: a card heap");
+    resources::resource_released((ph + PAGE) as u64);
+}
+
+/// The bytes the card reads from PC memory are counted by class at each sized bind: through the
+/// region's opened heap, through a registered home over PC memory (an upload heap), never through
+/// a home on the card; the bind's own size, never the home's width.
+#[test]
+fn card_reads_of_pc_memory_are_counted_by_class() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::DXGI_SAMPLE_DESC, Dxgi::*};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    attach_device(&dev);
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    let h = home_for(c as u64, Access::Read).expect("the region opened for the card");
+    assert_ne!(h.pc, 0, "PC memory");
+    let k = (h.pc - 1) as usize;
+    assert_eq!(class_name(k), region_at(c).unwrap().what);
+    let before = homes::read_bytes(k);
+    card_reads(&h, 4096, Use::View);
+    assert_eq!(gpu_at((c + 0x10) as u64, Access::Read, 256).map(|g| g.1), Some(((4 << 20) - 0x10) as u64));
+    assert_eq!(homes::read_bytes(k), (before.0 + 256, before.1 + 4096), "the bind's size, not the home's width");
+    // Registered homes: an upload heap's buffer is PC memory, a default heap's is the card's.
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let make = |ty, state| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let (up, card) = (make(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ), make(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON));
+    set_home(c + (1 << 20), 1 << 16, &up, 0);
+    set_home(c + (2 << 20), 1 << 16, &card, 0);
+    assert!(gpu_at((c + (1 << 20)) as u64, Access::Read, 100).is_some());
+    assert!(gpu_at((c + (2 << 20)) as u64, Access::Read, 1000).is_some());
+    assert_eq!(home((c + (2 << 20)) as u64).unwrap().pc, 0, "a card home");
+    assert_eq!(homes::read_bytes(k), (before.0 + 356, before.1 + 4096), "the upload heap's bind counted, the card's not");
+    assert!(slow_line().contains(", views "), "{}", slow_line());
+    clear_home(c + (1 << 20), 1 << 16);
+    clear_home(c + (2 << 20), 1 << 16);
+}
+
+/// The GPU window shares only the processor window its own thread made just before (the boot's
+/// pair), never one another thread made meanwhile (a parallel test's).
+#[test]
+fn a_gpu_window_does_not_share_another_threads_window() {
+    let theirs = std::thread::spawn(|| va(1 << 20, 0x20402000, 0x21, 0x4)).join().unwrap();
+    let mine = va(1 << 20, 0x20402000, 0x3, 0x801);
+    assert_ne!(mine, theirs);
+    let cpu = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let gpu = va(1 << 20, 0x20402000, 0x3, 0x801);
+    // Two windows unless VICTORY_MEM_ONE_POOL_WINDOW=1.
+    assert_eq!(gpu == cpu, crate::streaming::one_window(), "its own thread's twin only with one window");
+}
+
+/// Runs `f` on a thread and fails the test if it has not finished in 10 s (a stall).
+fn within_10s(what: &str, f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "stalled: {what}");
+}
+
+/// A listener takes a lock of its own (stream's), and a thread holding that lock asks mem for
+/// something (here a listener registration) at the same moment: mem runs listeners with no lock
+/// of its own held, so neither waits for the other.
+#[test]
+fn a_listener_that_locks_does_not_stall_a_thread_holding_its_lock() {
+    use std::sync::atomic::AtomicBool;
+    static THEIRS: Mutex<()> = Mutex::new(());
+    static IN_LISTENER: AtomicBool = AtomicBool::new(false);
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    fn takes_theirs(e: &MapEvent) {
+        let (MapEvent::Mapped { va, .. } | MapEvent::Unmapped { va, .. }) = *e;
+        if va == AT.load(Ordering::Relaxed) {
+            IN_LISTENER.store(true, Ordering::SeqCst);
+            drop(THEIRS.lock().unwrap());
+        }
+    }
+    fn other(_: &MapEvent) {}
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    AT.store(a, Ordering::Relaxed);
+    on_map(takes_theirs);
+    let p = pages(1);
+    within_10s("a map's listener against a thread holding the listener's lock", move || {
+        let held = THEIRS.lock().unwrap();
+        let mapper = std::thread::spawn(move || assert!(map_pages(a, &p)));
+        while !IN_LISTENER.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        on_map(other); // mem's own lock, wanted while the listener runs
+        drop(held);
+        mapper.join().unwrap();
+    });
+}
+
+/// A dropped home's resource goes to gfx's deferred release, which takes gfx's lock; a thread
+/// holding that lock looks a home up at the same moment. mem drops homes outside its locks.
+#[test]
+fn a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder() {
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    static GFX: Mutex<()> = Mutex::new(());
+    static IN_HOOK: AtomicBool = AtomicBool::new(false);
+    fn release_later(_: ID3D12Resource) {
+        IN_HOOK.store(true, Ordering::SeqCst);
+        drop(GFX.lock().unwrap());
+    }
+    set_release_later(release_later);
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 65536, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    let r = r.unwrap();
+    let at = 0x7fff_0000_0000usize; // a game address no test uses
+    set_home(at, 65536, &r, 0);
+    drop(r);
+    within_10s("a home's release against a lookup by the release hook's lock holder", move || {
+        let held = GFX.lock().unwrap();
+        let clearer = std::thread::spawn(move || clear_home(at, 65536));
+        while !IN_HOOK.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let _ = home(at as u64 + 0x100); // mem's homes lock, wanted while the hook waits
+        drop(held);
+        clearer.join().unwrap();
+    });
+}
+
+/// The game's own VirtualFree: the region and every home over it go at once (the address can
+/// come back before a new region lands there); a placeholder split changes nothing.
+#[test]
+fn a_game_virtual_free_forgets_the_region_and_its_homes() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let base = va(1 << 20, 0x20003000, 0x183, 0x22004);
+    assert!(region_at(base).is_some());
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 65536, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    set_home(base + 0x10000, 65536, &r.unwrap(), 0);
+    freed(base, 1 << 20, 0x8000 | 0x2); // a placeholder kept: nothing of ours changes
+    assert!(region_at(base).is_some());
+    freed(base, 0, 0x8000);
+    assert!(region_at(base).is_none(), "the region goes at the release");
+    assert!(home(base as u64 + 0x10000).is_none(), "and the home over it");
+}
+
+/// XMemVirtualQuery(process, address, info) as the header declares it: Windows' answer for the
+/// address, the class flags of our region, and 0 (no write) for a null buffer.
+#[test]
+fn virtual_query_answers_the_consoles_shape() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x21, 0x4);
+    let mut i = std::mem::MaybeUninit::<crate::BasicInformation>::zeroed();
+    assert_eq!(crate::virtual_query(usize::MAX, a + 0x1234, i.as_mut_ptr()), 1);
+    let i = unsafe { i.assume_init() };
+    assert_eq!(i.allocation_base, a);
+    assert_eq!(i.base, a + 0x1000);
+    let flags = crate::state().regions.iter().find(|r| r.base == a).unwrap().flags;
+    assert_eq!((i.flags, i.tag_code, i.tag), (flags, 0, [0; 4]));
+    assert_eq!(crate::virtual_query(usize::MAX, a, std::ptr::null_mut()), 0);
+}
+
+/// A small resource's home at the start of a bigger buffer's range (one allocation on the
+/// console): a lookup of the whole range answers the enclosing home, one of the small range the
+/// small home.
+#[test]
+fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let buffer = |width: u64| {
+        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let (small, big) = (buffer(65536), buffer(1 << 20));
+    let at = 0x7ffe_0000_0000usize; // a game address no other test uses
+    set_outer_home(at, 1 << 20, &big, 0);
+    set_home(at, 65536, &small, 0);
+    let whole = home_covering(at as u64, 1 << 20, Access::Read).expect("the enclosing home");
+    assert_eq!((whole.resource.as_raw(), whole.offset, whole.contiguous), (big.as_raw(), 0, 1 << 20));
+    let part = home_covering(at as u64 + 0x100, 0x100, Access::Read).expect("the inner home");
+    assert_eq!((part.resource.as_raw(), part.offset), (small.as_raw(), 0x100));
+    // The draw path's lookup answers what `home` does, inner and enclosing alike.
+    for a in [at + 0x100, at + 65536 + 0x40] {
+        let h = home(a as u64).unwrap();
+        assert_eq!(gpu_at(a as u64, Access::Read, 0), Some((h.gpu, h.contiguous)));
+    }
+    assert!(home_covering(at as u64, 2 << 20, Access::Read).is_none(), "no home holds more than the range");
+    clear_home(at, 65536);
+    // A texture's home is no buffer's: a small buffer in the rest of its range is the memory
+    // under it (gate4g's raw view 0xd600 into a 128x72 R32 texture's home).
+    let tdesc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 128, Height: 72, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let mut t: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut t) }.unwrap();
+    let t = t.unwrap();
+    set_home(at, 65536, &t, 0);
+    assert!(!home(at as u64 + 0xd600).unwrap().is_buffer(), "the texture is the home at its address");
+    let under = home_covering(at as u64 + 0xd600, 0x7fc, Access::Read).expect("the enclosing buffer");
+    assert_eq!((under.resource.as_raw(), under.offset), (big.as_raw(), 0xd600));
+    clear_home(at, 65536);
+    clear_outer_home(at);
+}
+
+/// Card memory by owner: a committed card buffer and a card heap count against their owner from
+/// their creation, and leave the figure when the runtime destroys them; upload memory is not
+/// card memory.
+#[test]
+fn card_memory_is_counted_by_owner_until_released() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let owner = "ledger test";
+    let of = || ledger::owners().into_iter().find(|o| o.0 == owner).map_or((0, 0), |o| (o.1, o.2));
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let make = |ty| {
+        let mut r: Option<ID3D12Resource> = None;
+        let state = if ty == D3D12_HEAP_TYPE_UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COMMON };
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let (card, upload) = (make(D3D12_HEAP_TYPE_DEFAULT), make(D3D12_HEAP_TYPE_UPLOAD));
+    ledger::resource(owner, &card);
+    ledger::resource(owner, &upload);
+    assert_eq!(of(), (1 << 20, 1), "the card buffer only");
+    let mine = || ledger::largest(usize::MAX).into_iter().filter(|x| x.0 == owner).collect::<Vec<_>>();
+    assert_eq!(mine().len(), 1, "listed among the largest");
+    assert!(mine()[0].1 == 1 << 20 && mine()[0].2.contains("1048576x1x1"), "{:?}", mine());
+    let mut h: Option<ID3D12Heap> = None;
+    unsafe { dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 4 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, ..Default::default() }, &mut h) }.unwrap();
+    let h = h.unwrap();
+    ledger::heap(owner, &h);
+    let mut p: Option<ID3D12Resource> = None;
+    unsafe { dev.CreatePlacedResource(&h, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut p) }.unwrap();
+    let p = p.unwrap();
+    assert_eq!(of(), (5 << 20, 2));
+    drop((card, upload));
+    assert_eq!(of(), (4 << 20, 1), "the buffer left the figure with its destruction");
+    assert!(mine().is_empty(), "and left the list");
+    drop((p, h));
+    assert_eq!(of(), (0, 0));
+}
+
+/// Over the budget the givers are asked for the excess and its margin, in order, until it is
+/// given; at or under the budget nobody is asked.
+#[test]
+fn over_the_budget_the_givers_are_asked_for_the_excess() {
+    let _serial = crate::serial();
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ASKED_FIRST: AtomicU64 = AtomicU64::new(0);
+    static ASKED_SECOND: AtomicU64 = AtomicU64::new(0);
+    residency::on_over_budget("test giver one", |want| {
+        ASKED_FIRST.store(want, Relaxed);
+        100 << 20
+    });
+    residency::on_over_budget("test giver two", |want| {
+        ASKED_SECOND.store(want, Relaxed);
+        u64::MAX
+    });
+    assert_eq!(residency::pressure(9000 << 20, 9000 << 20), 0);
+    assert_eq!(ASKED_FIRST.load(Relaxed), 0, "at the budget: nobody asked");
+    let given = residency::pressure(9500 << 20, 9000 << 20);
+    assert_eq!(ASKED_FIRST.load(Relaxed), (500 + 256) << 20, "the excess and the margin");
+    assert_eq!(ASKED_SECOND.load(Relaxed), (400 + 256) << 20, "the rest, from the next");
+    assert_eq!(given, (500 + 256) << 20, "never more than asked");
+}
+
+/// Contract R5: over the budget with no giver registered (gate5v: stream had none), nothing is
+/// asked, nothing given, and nothing stops (a stop would end this test's process).
+#[test]
+fn over_the_budget_with_no_giver_nothing_happens() {
+    assert_eq!(residency::ask(&[], 12_000 << 20, 9_200 << 20), 0);
+    assert_eq!(residency::ask(&[], u64::MAX, 1), 0);
+}
+
+/// Streamed textures' memory (stream's, no buffers in it) gets low residency priority; the
+/// game's targets, the pool and any buffer keep the normal one.
+#[test]
+fn only_streamed_textures_are_marked_for_demotion_first() {
+    assert!(residency::streamed_texture("stream: tile heaps", true));
+    assert!(residency::streamed_texture("stream: textures", true));
+    assert!(!residency::streamed_texture("stream: buffers", false));
+    assert!(!residency::streamed_texture("stream: tile heaps", false), "a heap that can hold buffers");
+    assert!(!residency::streamed_texture("the game's resources", true));
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::*};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let lowered = || host::counters().into_iter().find(|c| c.0.contains("marked low residency priority")).map_or(0, |c| c.1);
+    let heap = |flags| {
+        let mut h: Option<ID3D12Heap> = None;
+        unsafe { dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 1 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: flags, ..Default::default() }, &mut h) }.unwrap();
+        h.unwrap()
+    };
+    let before = lowered();
+    let (t, b) = (heap(D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES), heap(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS));
+    ledger::heap("stream: tile heaps", &t);
+    ledger::heap("stream: tile heaps", &b);
+    assert_eq!(lowered(), before + 1, "the texture heap only");
+}
+
+/// Reserved resources, debug layer on (its own process: `cargo test -p mem reserved -- --ignored`):
+/// a home set on a reserved texture, stream's window parts over a reserved buffer, and the ledger
+/// handed a reserved texture raise no Direct3D message (gate boot1: error 901 at every home set).
+#[test]
+#[ignore]
+fn reserved_resources_take_homes_and_the_ledger_with_no_debug_message() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::*, Dxgi::*};
+    let dev: ID3D12Device = unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        D3D12GetDebugInterface(&mut dbg).unwrap();
+        dbg.unwrap().EnableDebugLayer();
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let q: ID3D12InfoQueue = dev.cast().unwrap();
+    attach_device(&dev);
+    let reserved = |d: D3D12_RESOURCE_DESC| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+    let tex = reserved(D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: one, Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..Default::default() });
+    let buf = reserved(D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: one, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() });
+    let before = unsafe { q.GetNumStoredMessages() };
+    let c = va(4 << 20, 0x20003000, 0x183, 0x22004);
+    set_home(c, 1 << 16, &tex, 0);
+    assert_eq!(home(c as u64).map(|h| h.pc), Some(0), "a texture's home is the card's");
+    set_outer_homes_filled(&[(c + (1 << 20), 1 << 20, buf.clone())], |_| true);
+    assert_eq!(home((c + (1 << 20)) as u64).map(|h| h.pc), Some(0), "a window over tiles is the card's");
+    ledger::resource("reserved test", &tex);
+    let messages: Vec<String> = (before..unsafe { q.GetNumStoredMessages() }).filter_map(|i| unsafe {
+        let mut n = 0;
+        q.GetMessage(i, None, &mut n).ok()?;
+        let mut b = vec![0u8; n];
+        let m = b.as_mut_ptr() as *mut D3D12_MESSAGE;
+        q.GetMessage(i, Some(m), &mut n).ok()?;
+        Some(String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength)).into_owned())
+    }).collect();
+    assert!(messages.is_empty(), "debug layer: {messages:?}");
+    // The layer does report it: asking the reserved buffer directly is one message.
+    let mut p = D3D12_HEAP_PROPERTIES::default();
+    let n = unsafe { q.GetNumStoredMessages() };
+    let _ = unsafe { buf.GetHeapProperties(Some(&mut p), None) };
+    assert!(unsafe { q.GetNumStoredMessages() } > n, "the debug layer reports a reserved resource asked for its heap");
+    clear_home(c, 1 << 16);
+    clear_outer_home(c + (1 << 20));
+}
+
+/// VICTORY_MEM_POOL_IN_PC=1 on the software renderer, debug layer on (its own process: the pool is
+/// one per process; `cargo test -p mem pool_in_pc -- --ignored`): with the device there first, the
+/// pool is answered at once in PC memory (no fence, no driver wait), takes the game's
+/// unordered-access view with no debug-layer error (gate5a's error 340 on an upload heap), and
+/// the card copies the game's bytes out of it.
+#[test]
+#[ignore]
+fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    card::set_in_pc();
+    let dev: ID3D12Device = unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        D3D12GetDebugInterface(&mut dbg).unwrap();
+        dbg.unwrap().EnableDebugLayer();
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let q: ID3D12InfoQueue = dev.cast().unwrap();
+    attach_device(&dev);
+    let size = 64 << 20;
+    let t = std::time::Instant::now();
+    let base = va(size, 0x20003000, 0x283, 0x2404);
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    assert_ne!(base, 0);
+    assert!(ms < 1000.0, "the pool waited {ms:.0} ms");
+    assert_eq!(region_at(base).map(|r| r.home), Some(Home::WriteOnlyPool));
+    assert!(card::write_only_heaps().is_empty(), "no card heap");
+    unsafe { *((base + 0x1000) as *mut u64) = 0x5eed_1234 };
+    // The graphics heap (its parts declared, then pages mapped) and an uncached commit: in PC
+    // memory too, no fence raised at all (gate5e: the graphics heap's move took the driver's wait).
+    let gh = va(4 << 20, 0x42000, 0x7, 0x1);
+    unsafe { windows::Win32::System::Memory::VirtualFree(gh as _, 1 << 20, pages::SPLIT).unwrap() };
+    assert_eq!(virtual_alloc(gh, 1 << 20, 0x20406000, 0x27, 0x8404), gh);
+    assert_eq!(virtual_alloc(gh + (1 << 20), 3 << 20, 0x20406000, 0x27, 0x2404), gh + (1 << 20));
+    let gp = pages(64);
+    assert_eq!(map(gh, &gp), gh);
+    unsafe { *((gh + 0x100) as *mut u64) = 0x6a6a };
+    let uc = va(1 << 20, 0x20401000, 0x283, 0x42404);
+    assert_ne!(uc, 0);
+    assert_eq!(resources::graphics_heap_refused(), 1, "the graphics heap's move was asked, and kept it in PC memory");
+    assert_eq!(card::FENCES.get(), 0, "no address-space fence");
+    assert!(resources::piece_ranges().is_empty(), "the graphics heap stays PC memory");
+    let g = home((gh + 0x100) as u64).expect("the graphics heap opened for the card");
+    assert!(g.is_buffer());
+    assert_ne!(g.pc, 0, "the graphics heap's binds reach the census of reads over the bus");
+    // A card-written buffer in the pool stays a window of its opened buffer, so a view past the
+    // buffer's own length (the game's: gate5g, 4 elements at byte 80 of an 80-byte buffer) still
+    // lies in memory the card can view; a card-written texture gets a card heap of its own.
+    let uav = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert!(matches!(resources::buffer_made((base + 0x20000) as u64, 80, uav), resources::ResourceHome::PcMemory), "a buffer: a window of the pool");
+    let w = home((base + 0x20000 + 80) as u64).expect("past the buffer's end: still the pool's opened buffer");
+    assert!(w.is_buffer() && w.contiguous >= 8);
+    assert!(matches!(resources::resource_made((base + 0x40000) as u64, 0x10000, uav), resources::ResourceHome::Card), "a texture: a card heap");
+    resources::resource_released((base + 0x40000) as u64);
+    // The same in the placeholder area: a card-written buffer is its opened PC memory (X-703).
+    let ph = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(ph, &pages(1)), ph);
+    assert!(matches!(resources::buffer_made(ph as u64, 80, uav), resources::ResourceHome::PcMemory), "a placeholder-area buffer: PC memory opened for the card");
+    assert!(home((ph + 80) as u64).is_some_and(|h| h.is_buffer()));
+    let h = home((base + 0x1000) as u64).expect("the pool's PC memory opened for the card");
+    assert!(h.is_buffer() && h.offset >= 0x1000);
+    assert_ne!(h.pc, 0, "the pool's binds reach the census of reads over the bus");
+    unsafe {
+        let views: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }).unwrap();
+        let v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: h.offset / 4, NumElements: 115200, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } } };
+        dev.CreateUnorderedAccessView(&h.resource, None, Some(&v), views.GetCPUDescriptorHandleForHeapStart());
+        let errors: Vec<String> = (0..q.GetNumStoredMessages()).filter_map(|i| {
+            let mut n = 0;
+            q.GetMessage(i, None, &mut n).ok()?;
+            let mut b = vec![0u8; n];
+            let m = b.as_mut_ptr() as *mut D3D12_MESSAGE;
+            q.GetMessage(i, Some(m), &mut n).ok()?;
+            ((*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0).then(|| String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength)).into_owned())
+        }).collect();
+        assert!(errors.is_empty(), "debug layer: {errors:?}");
+        assert!(dev.GetDeviceRemovedReason().is_ok());
+        // The card reads the game's bytes there.
+        let cq: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+        let rd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut rb: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+        let rb = rb.unwrap();
+        l.CopyBufferRegion(&rb, 0, &h.resource, h.offset, 8);
+        l.CopyBufferRegion(&rb, 8, &g.resource, g.offset, 8);
+        l.Close().unwrap();
+        cq.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        cq.Signal(&f, 1).unwrap();
+        let e = CreateEventW(None, false, false, None).unwrap();
+        f.SetEventOnCompletion(1, e).unwrap();
+        WaitForSingleObject(e, INFINITE);
+        let mut out = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut out)).unwrap();
+        assert_eq!(*(out as *const u64), 0x5eed_1234);
+        assert_eq!(*(out as *const u64).add(1), 0x6a6a, "the card reads the graphics heap's bytes");
+    }
+    println!("pool of {} MiB answered in {ms:.0} ms in PC memory; the card read it and took the view", size >> 20);
+}

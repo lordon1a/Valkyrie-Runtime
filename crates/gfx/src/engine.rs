@@ -1,0 +1,1513 @@
+//! The xlate engine's programs (Decision 9): every game container translated offline into
+//! `<engine cache>\shader\dxil\<digest>.dxil` with a `.bind` that says what the program expects
+//! the host to bind (the old translator's contract, top of crates/xlate/src/emit/mod.rs, in lane
+//! D's text form). This file is the gfx side: which programs, and the root signature each
+//! pipeline of them gets.
+//!
+//! - **Choice, per run:** `VICTORY_SHADERS=engine` makes every pipeline from engine programs;
+//!   `lifter` (the default) keeps lane D's lifter cache. Not per pipeline: the two read views in
+//!   different forms from the same game slots (the lifter raw views with a remainder, the engine
+//!   real constant-buffer views and the title's buffer views), so one run serves one form. A
+//!   pipeline with a stage the engine lacks is skipped and counted.
+//! - **Lookup:** the container's digest; lane A's override folder first, then the engine cache.
+//! - **Root signature, per pipeline,** from its stages' `.bind`: user data as 32-bit root
+//!   constants at b0 in space 0 (one parameter per stage, that stage's visibility), the slot
+//!   table at t255 in space 1, the title's root views at b/t/u<i> in space 1 (i the title's root
+//!   parameter index), immediate samplers as static samplers s<n> in space 0 (the stage's
+//!   visibility), and both heaps indexed directly.
+
+pub(crate) mod contract;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+
+static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
+static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: containers with no engine program in the cache (each once; its pipelines are skipped)");
+static BIND_REFUSED: host::Counter = host::Counter::new("gfx: engine programs whose binding (.bind) gfx refuses (named in the log)");
+static PAIRS_USED: host::Counter = host::Counter::new("gfx: mesh pipelines made with lane G's mesh-pixel pairs");
+static PACKED_PAIRED: host::Counter = host::Counter::new("gfx: pipelines refused: a packed mesh program drawn with a pixel program (lane G: none expected)");
+static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program whose form is not its place's (vertex, mesh, pixel)");
+static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
+
+/// `VICTORY_SHADERS=engine`.
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread runs as an engine run with the cache's raw twins (`raw_views`), whatever
+    /// the switches say (the slot table and the view makers' engine forms).
+    pub(crate) static TEST_ENGINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if TEST_ENGINE.get() {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_SHADERS").as_deref() {
+        Ok("engine") => true,
+        Ok("auto") => {
+            host::log!("gfx: VICTORY_SHADERS=auto runs as engine: the choice is per run (engine.rs says why)");
+            true
+        }
+        _ => false,
+    })
+}
+
+/// The engine cache's shader folder: `VICTORY_ENGINE_CACHE`, or `native-cache-x` beside the
+/// lifter's cache. Its index must say `engine=container` and `slot_remap=1` (gfx binds the slot
+/// table the remap reads) in its first line.
+pub(crate) fn dir() -> std::path::PathBuf {
+    static D: OnceLock<std::path::PathBuf> = OnceLock::new();
+    D.get_or_init(|| {
+        let d = std::env::var_os("VICTORY_ENGINE_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| host::paths::cache_dir().with_file_name("native-cache-x")).join("shader");
+        let first = std::fs::read_to_string(d.join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
+        let has = |w: &str| first.split('\t').any(|x| x == w);
+        if !cfg!(test) && !(has("engine=container") && has("slot_remap=1")) {
+            host::log!("gfx: the engine cache's index ({}) first line is {first:?}", d.display());
+            host::stop!("gfx: the engine cache is not an engine=container, slot_remap=1 cache (used as it is)", ());
+        }
+        d
+    })
+    .clone()
+}
+
+/// Renderer port 5 (the cache's marker `port_cbv=1`, lane D): programs read constant buffers as
+/// raw bytes, a table's through the raw twin of its slot (the slot table's second remap run), a
+/// root one as a root SRV at the title's address. gfx makes constant-buffer views raw views of
+/// the title's bytes (16-byte lines, as the console takes them) and maps each twin to its slot's
+/// own host slot.
+pub(crate) fn port_cbv() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| {
+        on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == "port_cbv=1"))).unwrap_or(false)
+    })
+}
+
+/// The cache's raw twins (its marker `raw_views=2097152`, xlate `raw_twin`): a program reads every
+/// buffer it reads as raw bytes through a table or from the heap at the twin of its slot, the
+/// slot table's second remap run. gfx makes the twin of a slot whose view is not raw a raw view of
+/// the same bytes (views.rs), so the slot's own view keeps the title's form for the programs that
+/// read it typed or structured.
+pub(crate) fn raw_twins() -> bool {
+    #[cfg(test)]
+    if TEST_ENGINE.get() {
+        return true;
+    }
+    static R: OnceLock<bool> = OnceLock::new();
+    *R.get_or_init(|| {
+        on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == format!("raw_views={ENTRIES}")))).unwrap_or(false)
+    })
+}
+
+/// The slot table has the twin run (port 5's constant buffers, or the raw twins).
+fn twin_run() -> bool {
+    port_cbv() || raw_twins()
+}
+
+/// One user-data dword: its place, and the root parameter (and dword in it) that fills it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct User {
+    pub dword: u32,
+    pub param: u8,
+    pub kind: UserKind,
+    pub in_param: u32,
+}
+
+/// What a user dword holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum UserKind {
+    /// The title's 32-bit constants of the parameter, dword `in_param`.
+    Constants,
+    /// A descriptor table: its first descriptor's byte offset in its heap in the console's
+    /// sizes (index x 32 for views, x 16 for samplers).
+    Table,
+    /// The number of the dispatch's first thread group in x (the engine's group base, 0x107):
+    /// the PC dispatches at most 65,535 groups, so a larger dispatch runs in parts.
+    GroupBase,
+    /// The title address of the buffer view at byte `in_param` x 4 of the parameter's table
+    /// (the engine's view address, 0x101 low dword, 0x102 the bits from 32 up).
+    ViewAddress { high: bool },
+    /// The list's screen-door mask (slot 142; the engine's quad mask, 0x10c low dword, 0x10d
+    /// high), read by the fade form of a pixel program.
+    QuadMask { high: bool },
+    /// Title memory by address (0x100; memdir.rs): `in_param` 0 the view heap index of view 0,
+    /// 1 the views valid for this bind, 2 a program tag.
+    MemoryBase,
+    /// The colour targets the console exports as FP16_ABGR, bit n for target n (the engine's
+    /// 0x10e, lane D's X-680 round-toward-zero).
+    Fp16Targets,
+    /// Lane D's USER_DISPATCH_THREADS (0x10f): `in_param` 0..2 the thread counts of a DispatchX
+    /// in threads (X-699), u32::MAX for any other dispatch (all run).
+    DispatchThreads,
+    /// Lane G's USER_ROOT_LIMIT (0x110): the bytes behind the root view at title root parameter
+    /// `param`, to the end of its home (0: none; the view is then the sink buffer).
+    RootLimit,
+}
+
+/// What a program reads through one binding (a `view` line, lanes D and G): the contract check's
+/// expectation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Expect {
+    /// The title root parameter (a table's, or the root view's own number).
+    pub param: u8,
+    pub entry: Entry,
+    pub access: Access,
+    /// Direct3D 12's view dimension for a texture (2 tex1d .. 10 cubearray), else 1 (a buffer).
+    pub dim: u32,
+    pub form: Form,
+    /// Bytes an element (0: unknown or raw).
+    pub elem: u32,
+    /// The most bytes from the view's start the program touches, where static (0: not static).
+    pub reach: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Entry {
+    /// Index in the parameter's descriptor table (iew entry: byte offset / 32).
+    Table(u32),
+    Root,
+    /// Picked from the heap by a value in data.
+    Heap,
+    /// Picked from the parameter's table at an offset the program computes (lane D).
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Access {
+    Srv,
+    Uav,
+    Cbv,
+}
+
+/// A buffer's form (Texture for a texture).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Form {
+    Raw,
+    Typed,
+    Structured,
+    Texture,
+}
+
+fn expect(w: &[&str], line: &str) -> Result<Expect, String> {
+    let bad = || format!("bad line {line:?}");
+    let n = |i: usize| w.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or_else(bad);
+    let entry = match w.get(2).copied() {
+        Some("root") => Entry::Root,
+        Some("heap") => Entry::Heap,
+        Some("any") => Entry::Any,
+        _ => Entry::Table(n(2)?),
+    };
+    let access = match w.get(3).copied() {
+        Some("srv") => Access::Srv,
+        Some("uav") => Access::Uav,
+        Some("cbv") => Access::Cbv,
+        _ => return Err(bad()),
+    };
+    let (form, dim) = match w.get(4).copied() {
+        Some("raw") => (Form::Raw, 1),
+        Some("typed") => (Form::Typed, 1),
+        Some("structured") => (Form::Structured, 1),
+        Some(t) => (Form::Texture, match t {
+            "tex1d" => 2,
+            "tex1darray" => 3,
+            "tex2d" => 4,
+            "tex2darray" => 5,
+            "tex2dms" => 6,
+            "tex2dmsarray" => 7,
+            "tex3d" => 8,
+            "cube" => 9,
+            "cubearray" => 10,
+            _ => return Err(bad()),
+        }),
+        None => return Err(bad()),
+    };
+    Ok(Expect { param: n(1)? as u8, entry, access, dim, form, elem: n(5)?, reach: n(6)? })
+}
+
+/// A program's `.bind`.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct Bind {
+    /// The program's container digest (its cache key), for the contract check's lines.
+    pub key: String,
+    /// What the program reads through each binding (`view` lines; empty in caches before them).
+    pub expects: Vec<Expect>,
+    /// Descriptor tables' reachable entries (`table <param> <count>`; 0 unknown).
+    pub tables: Vec<(u8, u32)>,
+    pub stage: String,
+    pub user_dwords: u32,
+    pub user: Vec<User>,
+    pub samplers: Vec<(u32, D3D12_STATIC_SAMPLER_DESC)>,
+    pub root_cbv: Vec<u8>,
+    pub root_srv: Vec<u8>,
+    pub root_uav: Vec<u8>,
+    /// Title memory by address (lane H's `memory` line): directory root SRV, faults root UAV.
+    pub memory: Option<(u8, u8)>,
+}
+
+/// The slot table's root SRV register (the old translator's SLOT_STRIDES).
+pub(crate) const SLOT_TABLE: u8 = 255;
+/// Native ray tracing's registry's root SRV register (the engine's SLOT_RT_TABLE; rt's table).
+pub(crate) const RT_TABLE: u8 = 249;
+/// The remainder table's root SRV register (t244 space 1; xlate holds 245..=255): one u32 per host slot, the 0, 4, 8 or
+/// 12 bytes a raw view's start was moved down to its 16-byte line by (the PC takes raw views only
+/// from a 16-byte line); a program adds it to its offsets in that view (lane G).
+pub(crate) const REMAINDERS: u8 = 244;
+
+pub(crate) fn parse(text: &str) -> Result<Bind, String> {
+    let mut b = Bind::default();
+    for line in text.lines() {
+        let w: Vec<&str> = line.split('\t').collect();
+        let n = |i: usize| w.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or_else(|| format!("bad line {line:?}"));
+        let f = |i: usize| w.get(i).and_then(|x| x.parse::<f32>().ok()).ok_or_else(|| format!("bad line {line:?}"));
+        match w[0] {
+            "xlate" | "table_uav_write" | "threads" | "" => {}
+            "stage" => b.stage = w.get(1).copied().unwrap_or_default().to_string(),
+            "spaces" => {
+                if w[1..] != ["0", "1", "0"] {
+                    return Err(format!("register spaces {:?} (gfx binds user data and samplers in space 0, root views in space 1)", &w[1..]));
+                }
+            }
+            "user_dwords" => b.user_dwords = n(1)?,
+            "user" => {
+                let kind = match w.get(3).copied() {
+                    Some("Table") => UserKind::Table,
+                    Some("Constants") => UserKind::Constants,
+                    Some("Other(263)") => UserKind::GroupBase,
+                    Some("Other(257)") => UserKind::ViewAddress { high: false },
+                    Some("Other(258)") => UserKind::ViewAddress { high: true },
+                    Some("Other(268)") => UserKind::QuadMask { high: false },
+                    Some("Other(269)") => UserKind::QuadMask { high: true },
+                    Some("Other(270)") => UserKind::Fp16Targets,
+                    Some("Other(271)") => UserKind::DispatchThreads,
+                    Some("Other(256)") => UserKind::MemoryBase,
+                    Some("Other(272)") => UserKind::RootLimit,
+                    other => return Err(format!("user data of kind {other:?}")),
+                };
+                b.user.push(User { dword: n(1)?, param: n(2)? as u8, kind, in_param: n(4)? });
+            }
+            "sampler" => b.samplers.push((n(1)?, D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(n(2)? as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(n(3)? as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(n(4)? as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(n(5)? as i32),
+                MipLODBias: f(6)?,
+                MaxAnisotropy: n(7)?.clamp(1, 16),
+                ComparisonFunc: crate::pcrange::comparison(n(8)?.max(1)),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(n(9)?.min(2) as i32),
+                MinLOD: f(10)?,
+                MaxLOD: f(11)?,
+                ShaderRegister: n(1)?,
+                ..Default::default()
+            })),
+            "root_cbv" => b.root_cbv.push(n(1)? as u8),
+            "root_srv" => b.root_srv.push(n(1)? as u8),
+            "root_uav" => b.root_uav.push(n(1)? as u8),
+            "view" => b.expects.push(expect(&w, line)?),
+            "table" => b.tables.push((n(1)? as u8, n(2)?)),
+            // memory <directory slot> <pages> <page bytes> <read-only bit> <faults slot> <faults dwords>
+            "memory" => {
+                if (n(2)?, n(3)?) != (1 << 21, 1 << 16) || n(6)? > 16384 {
+                    return Err(format!("a title-memory directory gfx does not make: {line:?}"));
+                }
+                b.memory = Some((n(1)? as u8, n(5)? as u8));
+            }
+            other => return Err(format!("a .bind item gfx does not bind yet: {other} ({line:?})")),
+        }
+    }
+    Ok(b)
+}
+
+/// An engine program: its DXIL and what it binds.
+#[derive(Clone)]
+pub(crate) struct Program {
+    pub dxil: Arc<[u8]>,
+    pub bind: Arc<Bind>,
+    pub key: String,
+}
+
+/// The engine program for a game container (None: not translated, or a `.bind` gfx cannot bind,
+/// logged once).
+pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
+    let key = shader::overrides::digest(container).ok_or("not a program container")?;
+    static C: Mutex<Option<HashMap<String, Result<Program, String>>>> = Mutex::new(None);
+    if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return p.clone();
+    }
+    let profile = match shader::container::kind(container).map(|k| k.0) {
+        Some(k) => format!("{k}_6_6"),
+        None => String::new(),
+    };
+    let dir = dir().join("dxil");
+    let cached_bind = || cache_read(&dir.join(format!("{key}.bind")));
+    let (dxil, bind): (Option<Arc<[u8]>>, Option<Vec<u8>>) = match shader::overrides::find(&key, &profile) {
+        Some(o) => {
+            OVERRIDES_USED.hit();
+            (Some(o.dxil), o.bind.map(|b| b.to_vec()).or_else(cached_bind))
+        }
+        None => (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind()),
+    };
+    // Not in the offline cache: translated here, on a pipeline worker, and written into it.
+    let (dxil, bind) = match (dxil, bind) {
+        (None, _) | (_, None) if crate::later::on_worker() && !pair_forms_only(&key) && translate_here(container, &key) => {
+            (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind())
+        }
+        x => x,
+    };
+    let p = match (dxil, bind) {
+        (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
+            Ok(bind) => Ok(Program { dxil, bind: Arc::new(Bind { key: key.clone(), ..bind }), key: key.clone() }),
+            Err(e) => {
+                host::log!("gfx: engine program {key}: {e}");
+                BIND_REFUSED.hit();
+                Err(format!("engine program {key}: its binding refused: {e}"))
+            }
+        },
+        _ if pair_forms_only(&key) => Err(format!("mesh program {key} has pair or packed forms only (index: {})", result(&key).unwrap_or_default())),
+        _ => {
+            ENGINE_MISSING.hit();
+            // Its bytes for the next offline build (lane D): run/native-extra/containers/<digest>.dxbc,
+            // outside the repository (game bytes).
+            let d = host::paths::cache_dir().with_file_name("native-extra").join("containers");
+            let written = std::fs::create_dir_all(&d).is_ok() && std::fs::write(d.join(format!("{key}.dxbc")), container).is_ok();
+            host::log!("gfx: container {key} ({} bytes, profile {profile:?}, pipeline {}) has no engine program; its bytes written for the offline build: {written}", container.len(), crate::programs::last_number());
+            Err(format!("no engine program for container {key}"))
+        }
+    };
+    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
+    p
+}
+
+static TRANSLATED_HERE: host::Counter = host::Counter::new("gfx: programs translated at run time: not in the offline cache (0 after one run)");
+static TRANSLATE_REFUSED: host::Counter = host::Counter::new("gfx: programs the conversion engine refused at run time (named in the log)");
+
+/// A container the offline cache lacks, translated with the cache's own settings (its marker) by
+/// the conversion engine and its files written into the cache, its list lines appended: the next
+/// run finds it there. `VICTORY_TRANSLATE_MISSES=0`: not translated.
+fn translate_here(container: &[u8], key: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_TRANSLATE_MISSES").as_deref() != Ok("0")) {
+        return false;
+    }
+    static MARKER: OnceLock<String> = OnceLock::new();
+    let marker = MARKER.get_or_init(|| std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default());
+    let t = std::time::Instant::now();
+    match xlate::cache_files(container, marker) {
+        Ok(files) => {
+            static LISTS: Mutex<()> = Mutex::new(());
+            let d = dir();
+            let (lists, programs): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|(path, _)| path.ends_with(".tsv"));
+            let _g = LISTS.lock().unwrap();
+            // Into the cache's pack (one writer at a time: lane D's contract), or loose files
+            // where it has none; then the list lines.
+            if let Err(e) = xlate::cachepack::add(&d, &programs) {
+                host::log!("gfx: container {key}: its programs not added to the cache: {e}");
+            }
+            for (path, bytes) in &lists {
+                use std::io::Write;
+                let _ = std::fs::OpenOptions::new().append(true).create(true).open(d.join(path)).and_then(|mut f| f.write_all(bytes));
+            }
+            TRANSLATED_HERE.hit();
+            host::log!("gfx: container {key} translated at run time ({} files, {:.0} ms): written into the cache", files.len(), t.elapsed().as_secs_f64() * 1000.0);
+            true
+        }
+        Err(e) => {
+            TRANSLATE_REFUSED.hit();
+            host::log!("gfx: container {key}: the conversion engine refuses it at run time: {e}");
+            false
+        }
+    }
+}
+
+/// A file of the shader cache: from its pack (lane D's cachepack, opened once) or, where the
+/// cache has none, the loose file.
+fn cache_read(p: &std::path::Path) -> Option<Vec<u8>> {
+    let d = dir();
+    match p.strip_prefix(&d) {
+        Ok(rel) => xlate::cachepack::read(&d, &rel.to_string_lossy().replace('\\', "/")),
+        Err(_) => std::fs::read(p).ok(),
+    }
+}
+
+/// A program from the files `<base>.dxil` and `<base>.bind` (None: not there), cached by base.
+fn files(base: std::path::PathBuf, key: &str) -> Option<Result<Program, String>> {
+    static C: Mutex<Option<HashMap<std::path::PathBuf, Option<Result<Program, String>>>>> = Mutex::new(None);
+    if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&base) {
+        return p.clone();
+    }
+    let with = |ext: &str| cache_read(std::path::Path::new(&format!("{}.{ext}", base.display())));
+    let p = with("dxil").zip(with("bind")).map(|(dxil, b)| {
+        parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(Bind { key: key.to_string(), ..bind }), key: key.to_string() }).map_err(|e| {
+            host::log!("gfx: engine program {}: {e}", base.display());
+            BIND_REFUSED.hit();
+            format!("engine program {}: its binding refused: {e}", base.display())
+        })
+    });
+    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(base, p.clone());
+    p
+}
+
+/// Lane G's mesh-pixel pairs (index result `pairs N`): mesh program `m` for pixel program `p`,
+/// and the pixel program that replaces `p` for that pipeline alone, if there is one.
+fn pair(m: &str, p: &str) -> Option<(Result<Program, String>, Option<Result<Program, String>>)> {
+    let base = dir().join("meshpairs");
+    let ms = files(base.join(format!("{m}.{p}.ms")), m)?;
+    Some((ms, files(base.join(format!("{m}.{p}.ps")), p)))
+}
+
+/// Whether the index gives a program only as lane G's pairs or packed form (no plain one).
+fn pair_forms_only(key: &str) -> bool {
+    result(key).is_some_and(|r| r.starts_with("pairs") || r == "packed")
+}
+
+static NO_PAIR: host::Counter = host::Counter::new("gfx: pipelines whose pairs-only mesh program has no pair for their pixel program (refused: a miss to report)");
+
+/// The index's result column by key (`ok`, `pairs N`, `packed`, ...).
+fn result(key: &str) -> Option<String> {
+    static R: OnceLock<HashMap<String, String>> = OnceLock::new();
+    R.get_or_init(|| {
+        std::fs::read_to_string(dir().join("index.tsv")).unwrap_or_default().lines().skip(2).filter_map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            (c.len() >= 7).then(|| (c[0].to_string(), c[6].to_string()))
+        }).collect()
+    }).get(key).cloned()
+}
+
+/// A pipeline's fade form (lane D's quad-mask pixel programs, `<key>.qm`): the stream with the
+/// fade program and its root signature in place, made into a pipeline at the first faded draw.
+pub(crate) struct Fade {
+    stream: Vec<u8>,
+    _keep: Vec<Arc<[u8]>>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
+    pub root: ID3D12RootSignature,
+    pub layout: Arc<Layout>,
+    made: OnceLock<Option<ID3D12PipelineState>>,
+    queued: std::sync::atomic::AtomicBool,
+}
+unsafe impl Send for Fade {}
+unsafe impl Sync for Fade {}
+
+/// A made pipeline's final stream with the input layout copied out of the game's memory (it may
+/// not outlive the call): (stream, names, elements), the stream pointing at the copies.
+fn owned_stream(s: &[u8]) -> (Vec<u8>, Vec<std::ffi::CString>, Vec<u8>) {
+    let mut stream = s.to_vec();
+    let w = |o: usize| u64::from_le_bytes(stream[o..o + 8].try_into().unwrap()) as usize;
+    let (p, n) = (w(0x268), u32::from_le_bytes(stream[0x270..0x274].try_into().unwrap()) as usize);
+    let mut elements = if p == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p as *const u8, n * 32) }.to_vec() };
+    let names: Vec<std::ffi::CString> = (0..elements.len() / 32).map(|i| {
+        let at = u64::from_le_bytes(elements[i * 32..i * 32 + 8].try_into().unwrap()) as *const std::ffi::c_char;
+        if at.is_null() { std::ffi::CString::default() } else { unsafe { std::ffi::CStr::from_ptr(at) }.to_owned() }
+    }).collect();
+    for (i, nm) in names.iter().enumerate() {
+        elements[i * 32..i * 32 + 8].copy_from_slice(&(nm.as_ptr() as u64).to_le_bytes());
+    }
+    if p != 0 {
+        stream[0x268..0x270].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+    }
+    (stream, names, elements)
+}
+
+/// A graphics pipeline's variants in other colour target formats (the old layer's row 83): the
+/// console draws into targets of formats its pipeline does not name (an R10G10B10A2 pipeline
+/// into R11G11B10); the PC needs them named (error 613). Made at the first draw that needs one.
+pub(crate) struct Variants {
+    stream: Vec<u8>,
+    _keep: Vec<Arc<[u8]>>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
+    /// The root signature the stream names, held (the game may let go of it first).
+    _root: Option<ID3D12RootSignature>,
+    made: std::sync::Mutex<Vec<([u32; 8], Option<ID3D12PipelineState>)>>,
+}
+unsafe impl Send for Variants {}
+unsafe impl Sync for Variants {}
+
+static VARIANTS_MADE: host::Counter = host::Counter::new("gfx: pipeline variants in the target formats a draw binds (made at its first draw)");
+static VARIANTS_REFUSED: host::Counter = host::Counter::new("gfx: pipeline variants in bound target formats Direct3D 12 refused (those draws in the pipeline's own)");
+
+impl Variants {
+    pub(crate) fn new(s: &[u8], keep: &[Arc<[u8]>]) -> Variants {
+        let (stream, names, elements) = owned_stream(s);
+        let root = u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut std::ffi::c_void;
+        let root = unsafe { ID3D12RootSignature::from_raw_borrowed(&root) }.cloned();
+        Variants { stream, _keep: keep.to_vec(), _names: names, _elements: elements, _root: root, made: Default::default() }
+    }
+    /// The pipeline with colour target formats `formats` (the PC's numbers; 0 keeps the
+    /// pipeline's own), made at the first ask.
+    // ponytail: made on the game's thread at the draw (a few ms, once per variant); queue on
+    // the workers like the fade form if a run shows many.
+    pub(crate) fn get(&self, formats: [u32; 8]) -> Option<ID3D12PipelineState> {
+        let mut m = self.made.lock().unwrap();
+        if let Some((_, p)) = m.iter().find(|v| v.0 == formats) {
+            return p.clone();
+        }
+        let mut s = self.stream.clone();
+        let n = u32::from_le_bytes(s[0x2a4..0x2a8].try_into().unwrap()).min(8) as usize;
+        for (i, &f) in formats.iter().enumerate().take(n) {
+            if f != 0 {
+                s[0x284 + 4 * i..0x288 + 4 * i].copy_from_slice(&f.to_le_bytes());
+            }
+        }
+        let made = crate::device().and_then(|d| d.cast::<ID3D12Device2>().ok()).and_then(|dev2| {
+            match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
+                Ok(p) => {
+                    VARIANTS_MADE.hit();
+                    Some(p)
+                }
+                Err(e) => {
+                    if VARIANTS_REFUSED.hit() <= 4 {
+                        host::log!("gfx: a pipeline variant in target formats {formats:?} refused: {e} ({})", crate::last_debug_error());
+                    }
+                    None
+                }
+            }
+        });
+        m.push((formats, made.clone()));
+        made
+    }
+}
+
+/// What `stream` gives for a pipeline whose pixel program has a fade form.
+pub(crate) type FadePlan = (ID3D12RootSignature, Arc<Layout>, Arc<[u8]>);
+
+static FADE_FORMS: host::Counter = host::Counter::new("gfx: fade forms of pipelines made (at their first faded draw)");
+static FADE_REFUSED: host::Counter = host::Counter::new("gfx: fade forms of pipelines Direct3D 12 refused (those faded draws drawn solid)");
+
+impl Fade {
+    /// From the made pipeline's final stream (X-160 offsets): a copy with the fade program and
+    /// root, and the input layout copied out of the game's memory (it may not outlive the call).
+    pub(crate) fn new(s: &[u8], keep: &[Arc<[u8]>], plan: FadePlan) -> Fade {
+        let (root, layout, dxil) = plan;
+        let (mut stream, names, elements) = owned_stream(s);
+        stream[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
+        stream[0x30..0x38].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
+        stream[0x38..0x40].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
+        let mut keep = keep.to_vec();
+        keep.push(dxil);
+        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new(), queued: Default::default() }
+    }
+    /// The fade pipeline, made at the first ask (None: refused, counted; or, with pipelines made
+    /// on workers, not made yet: it is queued at the first ask).
+    pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&ID3D12PipelineState> {
+        if let Some(p) = self.made.get() {
+            return p.as_ref();
+        }
+        if crate::later::on() {
+            if !self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let f = self.clone();
+                crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+                    f.make();
+                }));
+            }
+            crate::later::urge(Arc::as_ptr(self) as usize);
+            return None;
+        }
+        self.make()
+    }
+    fn make(&self) -> Option<&ID3D12PipelineState> {
+        self.made.get_or_init(|| {
+            let dev2: ID3D12Device2 = crate::device()?.cast().ok()?;
+            let mut s = self.stream.clone();
+            match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
+                Ok(p) => {
+                    FADE_FORMS.hit();
+                    Some(p)
+                }
+                Err(e) => {
+                    if FADE_REFUSED.hit() <= 4 {
+                        host::log!("gfx: a fade form refused: {e} ({})", crate::last_debug_error());
+                    }
+                    None
+                }
+            }
+        }).as_ref()
+    }
+}
+
+/// Where a pipeline's root arguments go in its engine root signature.
+#[derive(Default, Debug)]
+pub(crate) struct Layout {
+    /// Per stage with user data: (root parameter, the stage's user dwords, its count).
+    pub user: Vec<(u32, Vec<User>, u32)>,
+    /// The slot table's root parameter.
+    pub slots: Option<u32>,
+    /// The title's root views: (title root parameter, kind 0 CBV 1 SRV 2 UAV, our root parameter).
+    pub views: Vec<(u8, u8, u32)>,
+    /// Title memory by address: our root parameters of the directory and the faults buffer.
+    pub memory: Option<(u32, u32)>,
+    /// Native ray tracing's registry: our root parameter.
+    pub rt: Option<u32>,
+    /// The remainder table: our root parameter.
+    pub remainders: Option<u32>,
+    /// The stages' bindings, for the contract check.
+    pub binds: Vec<Arc<Bind>>,
+}
+
+/// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
+/// set of needs.
+pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, &Bind)]) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut statics: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+    let mut layout = Layout::default();
+    let mut dwords = 0;
+    for &(vis, b) in stages {
+        if b.user_dwords > 0 {
+            layout.user.push((params.len() as u32, b.user.clone(), b.user_dwords));
+            dwords += b.user_dwords;
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: b.user_dwords } },
+                ShaderVisibility: vis,
+            });
+        }
+        for &(_, s) in &b.samplers {
+            statics.push(D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: vis, ..s });
+        }
+    }
+    let mut views: Vec<(u8, u8)> = Vec::new();
+    for &(_, b) in stages {
+        for (kind, list) in [(0u8, &b.root_cbv), (1, &b.root_srv), (2, &b.root_uav)] {
+            for &i in list.iter() {
+                if !views.contains(&(i, kind)) {
+                    views.push((i, kind));
+                }
+            }
+        }
+    }
+    let memory = stages.iter().find_map(|(_, b)| b.memory);
+    let (mut dir_p, mut faults_p) = (None, None);
+    for (i, kind) in views {
+        let ty = [D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV][kind as usize];
+        if kind == 1 && i == SLOT_TABLE {
+            layout.slots = Some(params.len() as u32);
+        } else if kind == 1 && i == RT_TABLE {
+            layout.rt = Some(params.len() as u32);
+        } else if kind == 1 && i == REMAINDERS {
+            layout.remainders = Some(params.len() as u32);
+        } else if memory.is_some_and(|m| kind == 1 && i == m.0) {
+            dir_p = Some(params.len() as u32);
+        } else if memory.is_some_and(|m| kind == 2 && i == m.1) {
+            faults_p = Some(params.len() as u32);
+        } else {
+            layout.views.push((i, kind, params.len() as u32));
+        }
+        dwords += 2;
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: ty,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: i as u32, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    layout.memory = dir_p.zip(faults_p);
+    layout.binds = stages.iter().map(|(_, b)| Arc::new((*b).clone())).collect();
+    if memory.is_some() && layout.memory.is_none() {
+        return Err("a title-memory program without its directory and faults views".into());
+    }
+    if dwords > 64 {
+        // ponytail: user data past the 64-dword root goes to a root constant buffer of a per-draw
+        // page; not needed by the boot pipelines.
+        return Err(format!("{dwords} root dwords (Direct3D 12 allows 64)"));
+    }
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: statics.len() as u32,
+                pStaticSamplers: statics.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAGS(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0 | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0),
+            },
+        },
+    };
+    let (mut blob, mut err) = (None, None);
+    if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) } {
+        let why = err.map(|e| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())).into_owned() }).unwrap_or_default();
+        return Err(format!("the engine root signature: {e} {why}"));
+    }
+    let blob = blob.ok_or("no root signature blob")?;
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    // The root signature is shared by its bytes; the layout is the caller's own: the user words'
+    // kinds and places (which dword holds a table's offset, a constant, a root view's limit) do
+    // not change the bytes, so a shared layout gave a later program the first one's user data.
+    static MADE: Mutex<Option<HashMap<Vec<u8>, ID3D12RootSignature>>> = Mutex::new(None);
+    let mut g = MADE.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(r) = m.get(bytes) {
+        return Ok((r.clone(), Arc::new(layout)));
+    }
+    let r: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, bytes) }.map_err(|e| format!("the engine root signature: {e}"))?;
+    crate::pipelib::root_made(r.as_raw() as usize, bytes);
+    m.insert(bytes.to_vec(), r.clone());
+    Ok((r, Arc::new(layout)))
+}
+
+/// A pipeline from engine programs: the stream with each stage's engine DXIL and the engine root
+/// signature in place (X-160 offsets), the rect geometry program for a rect pipeline. Err names
+/// why there is none (counted).
+pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'static str, &[u8])], keep: &mut Vec<Arc<[u8]>>) -> Result<(ID3D12RootSignature, Arc<Layout>, Option<FadePlan>), String> {
+    let mut progs = Vec::new();
+    let pixel = stages.iter().find(|x| x.0 == 0x28).and_then(|x| shader::overrides::digest(x.2));
+    let mut pair_ps = None;
+    for &(off, stage, c) in stages {
+        let key = shader::overrides::digest(c);
+        // A mesh program the index gives only in pairs (lane G's `pairs N`): straight to its pair
+        // for this pixel program (it has no plain form to look for first).
+        let pairs_only = off == 0x10 && key.as_deref().and_then(result).is_some_and(|r| r.starts_with("pairs"));
+        let p = match (pairs_only, key.as_deref(), pixel.as_deref()) {
+            (true, Some(m), Some(px)) => match pair(m, px) {
+                Some((ms, ps)) => {
+                    PAIRS_USED.hit();
+                    pair_ps = ps;
+                    ms.map_err(|e| format!("{stage}: {e}"))?
+                }
+                None => {
+                    NO_PAIR.hit();
+                    return Err(format!("{stage}: no mesh pair of program {m} for pixel program {px} (a miss to report)"));
+                }
+            },
+            _ => match program(c) {
+            Ok(p) => {
+                // Lane G: a mesh program packed for no pixel program (none in the store draws it).
+                if off == 0x10 && pixel.is_some() && key.as_deref().and_then(result).as_deref() == Some("packed") {
+                    PACKED_PAIRED.hit();
+                    return Err(format!("{stage}: mesh program {} is packed (lane G: no pixel program draws it), here with pixel program {}: a miss to report", key.clone().unwrap_or_default(), pixel.clone().unwrap_or_default()));
+                }
+                p
+            }
+            // A mesh program with no program of its own: lane G's pair for this pixel program.
+            Err(e) => match (off == 0x10, key.as_deref(), pixel.as_deref()) {
+                (true, Some(m), Some(px)) => match pair(m, px) {
+                    Some((ms, ps)) => {
+                        PAIRS_USED.hit();
+                        pair_ps = ps;
+                        ms.map_err(|e| format!("{stage}: {e}"))?
+                    }
+                    None => return Err(format!("{stage}: {e} (and no mesh pair with pixel program {px})")),
+                },
+                _ => return Err(format!("{stage}: {e}")),
+            },
+            },
+        };
+        // The program's form must be its place's: a vertex one at a vertex subobject (1), a mesh
+        // one at a mesh subobject (the console's 0x18, the PC's 0x19), pixel at the pixel place.
+        let number = u32::from_le_bytes(s[off..off + 4].try_into().unwrap());
+        let fits = match p.bind.stage.as_str() {
+            "Vs" => off == 0x10 && number == 1,
+            "Ms" => off == 0x10 && matches!(number, 0x18 | 0x19),
+            "Ps" => off == 0x28,
+            // Lane G's legacy geometry programs (0535c90): the title's vertex program feeds them.
+            "Gs" => off == 0x70,
+            _ => false,
+        };
+        if !fits {
+            MESH_FORM.hit();
+            return Err(format!("{stage}: an engine program in {} form at a place of subobject {number:#x}", p.bind.stage));
+        }
+        progs.push((off, stage, p));
+    }
+    let paired = pair_ps.is_some();
+    if let Some(ps) = pair_ps {
+        let ps = ps.map_err(|e| format!("PS: {e}"))?;
+        if let Some(x) = progs.iter_mut().find(|x| x.0 == 0x28) {
+            x.2 = ps;
+        }
+    }
+    // The stage by its subobject number at its place (the console's: a mesh pipeline puts its
+    // mesh program at the vertex place as 0x18 and its amplification program at the hull place
+    // as 0x17, before pcrange moves them to the PC's numbers).
+    let vis = |off: usize| match u32::from_le_bytes(s[off..off + 4].try_into().unwrap()) {
+        1 => D3D12_SHADER_VISIBILITY_VERTEX,
+        2 => D3D12_SHADER_VISIBILITY_PIXEL,
+        3 => D3D12_SHADER_VISIBILITY_DOMAIN,
+        4 => D3D12_SHADER_VISIBILITY_HULL,
+        0x18 | 0x19 if off == 0x10 => D3D12_SHADER_VISIBILITY_MESH,
+        0x17 | 0x18 => D3D12_SHADER_VISIBILITY_AMPLIFICATION,
+        _ => D3D12_SHADER_VISIBILITY_GEOMETRY,
+    };
+    let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), &*p.bind)).collect();
+    let (root, layout) = root_signature(dev, &binds)?;
+    // Lane D's fade form of the pixel program (`<key>.qm`), with its own root signature: made
+    // into a pipeline at the first draw with a screen-door mask. A pair's own pixel program has
+    // none.
+    let fade = progs.iter().find(|x| x.0 == 0x28).filter(|_| !paired).and_then(|(_, _, p)| files(dir().join("dxil").join(format!("{}.qm", p.key)), &p.key)).and_then(|q| q.ok()).and_then(|q| {
+        let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), if *off == 0x28 { &*q.bind } else { &*p.bind })).collect();
+        root_signature(dev, &binds).ok().map(|(r, l)| (r, l, q.dxil.clone()))
+    });
+    for (off, _, p) in &progs {
+        s[off + 8..off + 16].copy_from_slice(&(p.dxil.as_ptr() as u64).to_le_bytes());
+        s[off + 16..off + 24].copy_from_slice(&(p.dxil.len() as u64).to_le_bytes());
+        keep.push(p.dxil.clone());
+    }
+    s[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
+    ENGINE_PIPELINES.hit();
+    Ok((root, layout, fade))
+}
+
+static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines made from engine programs (VICTORY_SHADERS=engine)");
+
+/// A compute pipeline's engine program: its root signature, layout and DXIL.
+pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignature, Arc<Layout>, Arc<[u8]>), String> {
+    let p = program(cs).map_err(|e| format!("CS: {e}"))?;
+    if p.bind.stage != "Cs" {
+        MESH_FORM.hit();
+        return Err(format!("CS: an engine program in {} form", p.bind.stage));
+    }
+    let (root, layout) = root_signature(dev, &[(D3D12_SHADER_VISIBILITY_ALL, &*p.bind)])?;
+    ENGINE_COMPUTE.hit();
+    Ok((root, layout, p.dxil.clone()))
+}
+
+static BOUNDED_FORMS: host::Counter = host::Counter::new("gfx: bounded (.tc) forms of compute pipelines made (DispatchX in threads with a partial last group)");
+static BOUNDED_REFUSED: host::Counter = host::Counter::new("gfx: bounded (.tc) forms refused (those dispatches run their last group whole)");
+
+/// Lane D's bounded form of a compute program (`<key>.tc.dxil` and `.tc.bind`: the DispatchX
+/// thread counts as user data, `Other(271)`, and threads past them do nothing, as the console
+/// masks them): made at its first partial dispatch, on a worker.
+pub(crate) struct Bounded {
+    dxil: Arc<[u8]>,
+    bind: Bind,
+    made: OnceLock<Option<(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)>>,
+    queued: std::sync::atomic::AtomicBool,
+}
+unsafe impl Send for Bounded {}
+unsafe impl Sync for Bounded {}
+
+impl Bounded {
+    /// The bounded form of `cs`'s engine program, if lane D made one.
+    pub(crate) fn of(cs: &[u8]) -> Option<Arc<Bounded>> {
+        Self::from_key(&shader::overrides::digest(cs)?)
+    }
+    /// The bounded form named `key` in the engine cache.
+    pub(crate) fn from_key(key: &str) -> Option<Arc<Bounded>> {
+        Self::files(key, ".tc")
+    }
+    /// `key`'s program with `form` (".tc": bounded; "": the plain one, for comparison).
+    pub(crate) fn files(key: &str, form: &str) -> Option<Arc<Bounded>> {
+        let d = dir().join("dxil");
+        let dxil = cache_read(&d.join(format!("{key}{form}.dxil")))?;
+        let bind = parse(&String::from_utf8_lossy(&cache_read(&d.join(format!("{key}{form}.bind")))?)).ok()?;
+        Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new(), queued: Default::default() }))
+    }
+    /// Its pipeline, root and layout (None: refused, or not made yet: queued at the first ask).
+    pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
+        if let Some(p) = self.made.get() {
+            return p.as_ref();
+        }
+        if crate::later::on() {
+            if !self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let b = self.clone();
+                crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+                    b.make();
+                }));
+            }
+            crate::later::urge(Arc::as_ptr(self) as usize);
+            return None;
+        }
+        self.make()
+    }
+    #[cfg(test)]
+    pub(crate) fn made_now(&self) -> bool {
+        self.make().is_some()
+    }
+    fn make(&self) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
+        self.made.get_or_init(|| {
+            let dev = crate::device()?;
+            let made = root_signature(&dev, &[(D3D12_SHADER_VISIBILITY_ALL, &self.bind)]).and_then(|(root, layout)| {
+                let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.dxil.as_ptr() as *const _, BytecodeLength: self.dxil.len() },
+                    ..Default::default()
+                };
+                let r = crate::errors_expected(|| crate::pipelib::compute(&d, &self.dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
+                let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
+                r.map(|p| (p, root, layout)).map_err(|e| e.to_string())
+            });
+            match made {
+                Ok(m) => {
+                    BOUNDED_FORMS.hit();
+                    Some(m)
+                }
+                Err(e) => {
+                    if BOUNDED_REFUSED.hit() <= 4 {
+                        host::log!("gfx: a bounded compute form refused: {e}");
+                    }
+                    None
+                }
+            }
+        }).as_ref()
+    }
+}
+
+/// Whether the console exports a colour target of this title format as FP16_ABGR (lane X's
+/// export-format table, X-692: the class never depends on blend or alpha to coverage).
+pub(crate) fn fp16_export(f: u32) -> bool {
+    matches!(f,
+        // 8-bit UNORM and SNORM, sRGB and BGRA/BGRX included
+        28 | 29 | 31 | 49 | 51 | 61 | 63 | 87 | 88 | 91 | 93
+        // R10G10B10A2_UNORM, R11G11B10_FLOAT, R9G9B9E5, B5G6R5, B5G5R5A1, B4G4R4A4, A8, R10G10B10_XR_BIAS
+        | 24 | 26 | 67 | 85 | 86 | 115 | 65 | 89
+        // 16-bit FLOAT
+        | 10 | 34 | 54
+        // the console's own
+        | 100 | 101 | 103 | 111..=117 | 189)
+}
+
+/// A graphics stream's FP16-exported colour targets, bit n for target n, from its title formats
+/// (X-160: formats at +0x284, count at +0x2a4; blend at +0x88, target 0's factors at +0x9c..):
+/// with dual-source blending target 1 takes target 0's format.
+pub(crate) fn fp16_targets(s: &[u8]) -> u32 {
+    if s.len() < 0x2a8 {
+        return 0;
+    }
+    let w = |o: usize| u32::from_le_bytes(s[o..o + 4].try_into().unwrap());
+    let n = w(0x2a4).min(8) as usize;
+    let mut bits = (0..n).filter(|&i| fp16_export(w(0x284 + 4 * i))).fold(0, |b, i| b | 1 << i);
+    // D3D12_BLEND_SRC1_COLOR..INV_SRC1_ALPHA (16..19) in target 0's colour or alpha factors.
+    let dual = [0x9c, 0xa0, 0xa8, 0xac].iter().any(|&o| (16..=19).contains(&w(o)));
+    if dual && n > 0 {
+        bits = bits & !2 | (bits & 1) << 1;
+    }
+    bits
+}
+
+#[cfg(test)]
+#[test]
+fn fp16_targets_by_title_format_and_dual_source() {
+    let mut s = vec![0u8; 0x2b0];
+    let put = |s: &mut Vec<u8>, o: usize, v: u32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut s, 0x2a4, 3);
+    put(&mut s, 0x284, 28); // RGBA8 unorm: FP16
+    put(&mut s, 0x288, 2); // RGBA32 float: not
+    put(&mut s, 0x28c, 10); // RGBA16 float: FP16
+    assert_eq!(fp16_targets(&s), 0b101);
+    put(&mut s, 0xa0, 17); // target 0 blends with INV_SRC1_COLOR: target 1 takes target 0's format
+    assert_eq!(fp16_targets(&s), 0b111);
+}
+
+/// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest).
+pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
+    static M: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let m = M.get_or_init(|| std::fs::read_to_string(dir().join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(v, g)| (v.to_string(), g.to_string())).collect());
+    let g = m.get(&shader::overrides::digest(vs)?)?;
+    cache_read(&dir().join("rectgs").join(format!("{g}.dxil"))).map(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_bind_parses() {
+        let b = super::parse("xlate\t2\tabc\nstage\tPs\nspaces\t0\t1\t0\nuser_dwords\t12\nuser\t8\t0\tTable\t0\nsampler\t0\t85\t1\t1\t1\t0\t4\t1\t0\t0\t12\nroot_srv\t255\ntable_uav_write\t0\t8\n").unwrap();
+        assert_eq!((b.stage.as_str(), b.user_dwords, b.user.len(), b.samplers.len(), b.root_srv.as_slice()), ("Ps", 12, 1, 1, &[255u8][..]));
+        assert!(b.user[0].kind == super::UserKind::Table && b.user[0].dword == 8 && b.user[0].param == 0);
+        let u = super::parse("user\t5\t0\tOther(263)\t0\nuser\t6\t1\tOther(258)\t8\n").unwrap();
+        assert_eq!((u.user[0].kind, u.user[1].kind, u.user[1].in_param), (super::UserKind::GroupBase, super::UserKind::ViewAddress { high: true }, 8));
+        let m = super::parse("user\t5\t0\tOther(256)\t1\nmemory\t254\t2097152\t65536\t2147483648\t253\t13194\n").unwrap();
+        assert_eq!((m.user[0].kind, m.user[0].in_param, m.memory), (super::UserKind::MemoryBase, 1, Some((254, 253))));
+        assert!(super::parse("memory\t254\t1024\t65536\t2147483648\t253\t13194\n").is_err(), "a directory of another shape is named");
+        let q = super::parse("user\t9\t0\tOther(268)\t0\nuser\t10\t0\tOther(269)\t0\n").unwrap();
+        assert_eq!((q.user[0].kind, q.user[1].kind), (super::UserKind::QuadMask { high: false }, super::UserKind::QuadMask { high: true }));
+        assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
+        assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
+        // The remainder table (t244) is a root SRV of its own, beside the slot table.
+        let r = super::parse("root_srv\t255\nroot_srv\t244\n").unwrap();
+        assert_eq!(r.root_srv, vec![255, super::REMAINDERS]);
+    }
+}
+
+// --- The list side -------------------------------------------------------------------------------
+// In engine runs the title's root signature and root arguments are not handed to the PC list
+// (the PC list holds the engine root signature of the pipeline that draws): they are kept per
+// list, and every draw writes them into its pipeline's layout.
+
+static PARAMS_PAST_64: host::Counter = host::Counter::new("gfx: title root arguments at a parameter past 63 (a root signature has at most 64: dropped)");
+
+/// Values by title root parameter (a root signature has at most 64), with the set ones' bits.
+struct Params {
+    set: u64,
+    v: [u64; 64],
+}
+impl Default for Params {
+    fn default() -> Self {
+        Params { set: 0, v: [0; 64] }
+    }
+}
+
+fn set(m: &mut Params, param: u32, v: u64) {
+    if param >= 64 {
+        PARAMS_PAST_64.hit();
+        return;
+    }
+    m.set |= 1 << param;
+    m.v[param as usize] = v;
+}
+
+fn get(m: &Params, param: u32) -> Option<u64> {
+    (param < 64 && m.set >> param & 1 != 0).then(|| m.v[param as usize])
+}
+
+/// A list's title root arguments (graphics).
+#[derive(Default)]
+pub(crate) struct ListState {
+    /// By title root parameter (a root signature has at most 64): set bits, then the values.
+    tables: Params,
+    consts: Vec<Vec<u32>>,
+    views: Params,
+    /// The last draw's user data, its buffers kept for the next (`before_draw`).
+    pub user_buf: Vec<(u32, Vec<u32>)>,
+    /// The engine root signature on the PC list now (its pointer; 0: none).
+    root: usize,
+    /// The dispatch part's first group in x (UserKind::GroupBase).
+    pub group_base: u32,
+    /// The draw's screen-door mask (UserKind::QuadMask; all ones: none).
+    pub quad_mask: u64,
+    /// The drawing pipeline's FP16-exported targets (UserKind::Fp16Targets).
+    pub fp16: u32,
+    /// Title memory at this bind (memdir.rs): directory, faults, view count.
+    pub memory: Option<(u64, u64, u32)>,
+    /// The pipeline's number, the tag title-memory faults carry (k=2, under 2^30).
+    pub program: u32,
+    /// The thread counts of the DispatchX being made (UserKind::DispatchThreads; all MAX: none).
+    pub threads: [u32; 3],
+    /// The DispatchX being made runs the pipeline's bounded form (`Bounded`).
+    pub bounded: bool,
+    /// The title root signature set last on this side of the list (its object; 0: none since
+    /// the reset) and the title root parameters bound since it last changed, bit n parameter n.
+    sig: usize,
+    since: u64,
+    /// The game list, for the contract check's call traces (trace.rs).
+    pub list: usize,
+}
+
+static SIGNATURE_CHANGES: host::Counter = host::Counter::new("gfx: engine title root signatures changed on a list (the root arguments kept, as the console keeps them)");
+static ARGS_CARRIED: host::Counter = host::Counter::new("gfx: engine draws reading a root argument bound on the list only before its root signature last changed (the console reads the new signature's place: right only where it is the old one's)");
+
+impl ListState {
+    /// The list records on a new PC list (sched.rs, a cut): the engine root signature is set
+    /// again at the next draw.
+    pub(crate) fn new_pc_list(&mut self) {
+        self.root = 0;
+    }
+    /// Set{Compute,Graphics}RootSignature. The console's rule (xgs12_10.dll, both functions):
+    /// the list takes the signature's parameter-to-place map and writes the heap bases at its
+    /// places; no root argument is cleared, and each later bind is written at the place the
+    /// signature then current gives its parameter. So nothing is dropped here (Direct3D 12 on
+    /// the PC would make every argument stale); what was bound before a change is marked.
+    pub(crate) fn signature(&mut self, s: usize) {
+        if s != self.sig {
+            if self.sig != 0 {
+                SIGNATURE_CHANGES.hit();
+            }
+            self.sig = s;
+            self.since = 0;
+        }
+    }
+    fn mark(&mut self, param: u32) {
+        if param < 64 {
+            self.since |= 1 << param;
+        }
+    }
+    /// Whether title root parameter `param` was bound on this list since its root signature last
+    /// changed (false also for one never bound).
+    pub(crate) fn fresh(&self, param: u32) -> bool {
+        param < 64 && self.since >> param & 1 != 0
+    }
+    /// The parameters holding a value bound only before the root signature last changed.
+    pub(crate) fn carried_bits(&self) -> u64 {
+        let consts = self.consts.iter().take(64).enumerate().filter(|c| !c.1.is_empty()).fold(0u64, |b, (i, _)| b | 1 << i);
+        (self.tables.set | self.views.set | consts) & !self.since
+    }
+    fn carried(&self, param: u32) -> bool {
+        param < 64 && self.carried_bits() >> param & 1 != 0
+    }
+    pub(crate) fn reset(&mut self) {
+        let (mut consts, user_buf) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf));
+        consts.iter_mut().for_each(Vec::clear);
+        *self = ListState { consts, user_buf, ..ListState::default() };
+    }
+    pub(crate) fn table(&mut self, param: u32, h: u64) {
+        set(&mut self.tables, param, h);
+        self.mark(param);
+    }
+    /// The game handle of the table the title bound at root parameter `param`.
+    pub(crate) fn table_of(&self, param: u32) -> Option<u64> {
+        get(&self.tables, param)
+    }
+    pub(crate) fn constants(&mut self, param: u32, n: u32, src: *const u32, off: u32) {
+        let p = param as usize;
+        if self.consts.len() <= p {
+            self.consts.resize_with(p + 1, Vec::new);
+        }
+        let v = &mut self.consts[p];
+        let end = (off + n) as usize;
+        if v.len() < end {
+            v.resize(end, 0);
+        }
+        v[off as usize..end].copy_from_slice(unsafe { std::slice::from_raw_parts(src, n as usize) });
+        self.mark(param);
+    }
+    pub(crate) fn view(&mut self, param: u32, addr: u64) {
+        set(&mut self.views, param, addr);
+        self.mark(param);
+    }
+    /// The census: each root view the title bound, its game address and first four words.
+    pub(crate) fn views_text(&self) -> String {
+        (0..64u32).filter_map(|p| get(&self.views, p).map(|a| (p, a))).map(|(p, a)| {
+            let words = if crate::readable(a as usize, 16) { format!(" {:?}", unsafe { std::ptr::read_unaligned(a as *const [f32; 4]) }) } else { String::new() };
+            format!("root {p} at {a:#x}{words}")
+        }).collect::<Vec<_>>().join(", ")
+    }
+}
+
+static MEMORY_UNMADE: host::Counter = host::Counter::new("gfx: title-memory binds with no directory (it could not be made: the program reads zeros)");
+static VIEWS_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a root view the title had not bound (the sink buffer, limit 0: the program reads 0 there)");
+static RT_TABLE_UNSET: host::Counter = host::Counter::new("gfx: engine draws that trace with no ray-tracing registry yet (t249 the empty one: no ray traced)");
+static TABLES_UNSET: host::Counter = host::Counter::new("gfx: engine draws with a user-data table the title had not bound (0 given)");
+static SAMPLER_TABLES: host::Counter = host::Counter::new("gfx: engine user-data sampler tables");
+
+/// The user-data value of a table bound at game handle `h`: a view table's first descriptor's
+/// byte offset in the title's heap (slot x 32); a sampler table's (its real handle) slot x 16.
+fn table_value(h: u64) -> u32 {
+    if let Some(v) = crate::views::get().filter(|v| v.game_slot(h as usize).is_some()) {
+        return (h as usize - v.base()) as u32;
+    }
+    SAMPLER_TABLES.hit();
+    let (start, incr) = crate::sampler_heap_gpu().unwrap_or((0, 1));
+    (h.saturating_sub(start) / incr.max(1) * 16) as u32
+}
+
+/// What a draw of an engine pipeline puts on the PC list (the caller makes the calls): its root
+/// signature when it is not there yet, each stage's user data, the slot table, the root views
+/// (title parameter, our parameter, kind 0 CBV 1 SRV 2 UAV, the title's address, its card address,
+/// the bytes behind it).
+pub(crate) struct Apply {
+    pub root: Option<ID3D12RootSignature>,
+    pub user: Vec<(u32, Vec<u32>)>,
+    pub slots: Option<(u32, u64)>,
+    pub views: Vec<(u8, u32, u8, u64, u64, u32)>,
+    /// Title memory: (directory parameter, its address, faults parameter, its address).
+    pub memory: Option<(u32, u64, u32, u64)>,
+    /// Native ray tracing's registry: (parameter, its address).
+    pub rt: Option<(u32, u64)>,
+    /// The remainder table: (parameter, its address).
+    pub remainders: Option<(u32, u64)>,
+}
+
+pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
+    st.memory = layout.memory.and_then(|_| crate::memdir::bind());
+    if layout.memory.is_some() && st.memory.is_none() {
+        MEMORY_UNMADE.hit();
+    }
+    let new_root = (st.root != root.as_raw() as usize).then(|| {
+        st.root = root.as_raw() as usize;
+        root.clone()
+    });
+    // The root views first: their card addresses and the bytes behind each (RootLimit). One the
+    // title had not bound is the sink buffer with 0 bytes (a program's read there gives 0).
+    // (title parameter, our parameter, kind, title address, card address, bytes behind it)
+    let views: Vec<(u8, u32, u8, u64, u64, u32)> = layout.views.iter().map(|&(gp, kind, i)| {
+        let access = if kind == 2 { mem::Access::Write } else { mem::Access::Read };
+        match get(&st.views, gp as u32).filter(|&a| a != 0) {
+            Some(a) => {
+                let (gpu, limit) = crate::root_view(a, access);
+                (gp, i, kind, a, gpu, limit)
+            }
+            None => {
+                VIEWS_UNSET.hit();
+                (gp, i, kind, 0, crate::sink_va(), 0)
+            }
+        }
+    }).collect();
+    let limit_of = |param: u8| views.iter().find(|v| v.0 == param).map_or(0, |v| v.5);
+    let mut bufs = std::mem::take(&mut st.user_buf);
+    bufs.resize_with(layout.user.len(), Default::default);
+    let mut user = bufs;
+    for ((param, users, n), (p, vals)) in layout.user.iter().zip(user.iter_mut()) {
+        *p = *param;
+        vals.clear();
+        vals.resize(*n as usize, 0);
+        for u in users {
+            let table = || get(&st.tables, u.param as u32).or_else(|| {
+                TABLES_UNSET.hit();
+                None
+            });
+            let v = match u.kind {
+                UserKind::Table => table().map_or(0, table_value),
+                UserKind::Constants => st.consts.get(u.param as usize).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
+                UserKind::GroupBase => st.group_base,
+                UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
+                UserKind::Fp16Targets => st.fp16,
+                UserKind::DispatchThreads => st.threads.get(u.in_param as usize).copied().unwrap_or(u32::MAX),
+                UserKind::RootLimit => limit_of(u.param),
+                UserKind::MemoryBase => match u.in_param {
+                    0 => crate::memdir::BASE,
+                    1 => st.memory.map_or(0, |m| m.2),
+                    _ => st.program,
+                },
+                UserKind::ViewAddress { high } => {
+                    let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
+                    if high { (a >> 32) as u32 } else { a as u32 }
+                }
+            };
+            if let Some(x) = vals.get_mut(u.dword as usize) {
+                *x = v;
+            }
+        }
+    }
+    // Every root parameter the layout declares is bound (a root view has no bounds: one left
+    // unset reads whatever the card finds at its address, a page fault and the device removed):
+    // the real table, else zeros (a read-only zero buffer for what is read; the sink for the
+    // faults buffer, written).
+    let memory = layout.memory.map(|(dp, fp)| match st.memory {
+        Some((dv, fv, _)) => (dp, dv, fp, fv),
+        None => (dp, zero_va(), fp, crate::sink_va()),
+    });
+    let rt = layout.rt.and_then(|i| match crate::memdir::rt_table() {
+        0 => {
+            RT_TABLE_UNSET.hit();
+            crate::memdir::empty_rt_table().map(|va| (i, va))
+        }
+        va => Some((i, va)),
+    });
+    let reads = |u: &User| matches!(u.kind, UserKind::Table | UserKind::ViewAddress { .. } | UserKind::Constants);
+    if layout.user.iter().flat_map(|u| &u.1).any(|u| reads(u) && st.carried(u.param as u32)) || layout.views.iter().any(|v| st.carried(v.0 as u32)) {
+        ARGS_CARRIED.hit();
+    }
+    contract::check(st, layout, &views);
+    fill_holes(st, layout);
+    let remainders = layout.remainders.map(|i| {
+        (i, crate::views::remainders_va().unwrap_or_else(|| {
+            ROOTS_ZERO.hit();
+            zero_va()
+        }))
+    });
+    let slots = layout.slots.map(|i| {
+        (i, slot_table().map_or_else(|| {
+            ROOTS_ZERO.hit();
+            zero_va()
+        }, |t| t.2))
+    });
+    Apply { root: new_root, user, slots, views, memory, rt, remainders }
+}
+
+static ROOTS_ZERO: host::Counter = host::Counter::new("gfx: engine root tables bound at the zero buffer (the slot or remainder table not made yet)");
+
+/// A read-only buffer of zeros as large as the largest table a root SRV names (the slot table):
+/// what a declared root SRV with nothing of its own reads.
+fn zero_va() -> u64 {
+    static Z: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    Z.get_or_init(|| {
+        let dev = crate::device()?;
+        let width = (bytes() as u64).max(crate::views::host_slots() as u64 * 4).next_multiple_of(1 << 16);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.ok()?;
+        host::log!("gfx: the zero buffer for unset root tables: {} MiB", width >> 20);
+        r
+    })
+    .as_ref()
+    .map_or(0, |r| unsafe { r.GetGPUVirtualAddress() })
+}
+
+static HOLES: host::Counter = host::Counter::new("gfx: engine draws whose programs read a table entry with no view of its own (given a null view)");
+
+/// Every table entry the stages' bind files say their programs read (`view` lines and `table`
+/// counts) holds a view of its own; one that does not (never written, or its host slot since
+/// another slot's) is given a null view of the program's kind before the draw.
+fn fill_holes(st: &ListState, layout: &Layout) {
+    let Some(dev) = crate::device() else { return };
+    let mut filled = false;
+    for b in &layout.binds {
+        let mut fill = |param: u8, i: u32, uav: bool, dim: u32| {
+            let Some(h) = get(&st.tables, param as u32) else { return };
+            let game = h as usize + i as usize * crate::views::RECORD;
+            if crate::views::holds_own(game) == Some(false) {
+                crate::views::fill_null(&dev, game, uav, dim);
+                filled = true;
+            }
+        };
+        for e in &b.expects {
+            if let Entry::Table(i) = e.entry {
+                fill(e.param, i, e.access == Access::Uav, e.dim);
+            }
+        }
+        for &(param, n) in &b.tables {
+            // ponytail: the first 4,096 entries (bindless ranges are heap-indexed); a raw SRV
+            // where no `view` line names the entry's kind.
+            for i in 0..n.min(4096) {
+                if !b.expects.iter().any(|e| e.param == param && e.entry == Entry::Table(i)) {
+                    fill(param, i, false, 1);
+                }
+            }
+        }
+    }
+    if filled {
+        HOLES.hit();
+    }
+}
+
+// --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------
+// 2^21 stride dwords (bits 0..29 the bytes per element of the buffer view at that game slot, bit
+// 31 an integer format, bit 30 a signed one), 2^21 title addresses (qwords, 0 here: only programs
+// that walk the memory behind a picked descriptor read them), then 2^21 remap dwords: the host
+// slot each game slot reads, a null view where none is mapped. Indexed by the game slot.
+
+const ENTRIES: usize = 1 << 21;
+const STRIDES: usize = 0;
+const REMAP: usize = ENTRIES * 4 + ENTRIES * 8;
+/// Port 5: the twin run, the host slot of each game slot's raw twin.
+const TWIN: usize = REMAP + ENTRIES * 4;
+
+fn bytes() -> usize {
+    TWIN + if twin_run() { ENTRIES * 4 } else { 0 }
+}
+
+static TABLE: OnceLock<Option<(ID3D12Resource, usize, u64)>> = OnceLock::new();
+
+fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
+    if !on() {
+        return None;
+    }
+    TABLE.get_or_init(|| {
+        let dev = crate::device()?;
+        let views = crate::views::get()?;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes() as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) }.ok()?;
+        let r = r?;
+        let mut p = std::ptr::null_mut();
+        unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
+        let null = views.null_slot(&dev, false);
+        unsafe {
+            std::ptr::write_bytes(p as *mut u8, 0, REMAP);
+            std::slice::from_raw_parts_mut((p as usize + REMAP) as *mut u32, ENTRIES).fill(null);
+            if twin_run() {
+                std::slice::from_raw_parts_mut((p as usize + TWIN) as *mut u32, ENTRIES).fill(views.null_slot(&dev, true));
+            }
+        }
+        host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}, port 5 {}", bytes() >> 20, port_cbv());
+        let va = unsafe { r.GetGPUVirtualAddress() };
+        Some((r, p as usize, va))
+    })
+    .as_ref()
+}
+
+/// The title address of each game slot's buffer view (0: none), for UserKind::ViewAddress; the
+/// slot table's address column holds the same for programs that pick a view by index.
+static ADDRESSES: OnceLock<Box<[std::sync::atomic::AtomicU64]>> = OnceLock::new();
+
+fn addresses() -> &'static [std::sync::atomic::AtomicU64] {
+    ADDRESSES.get_or_init(|| (0..ENTRIES).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+}
+
+/// A game slot's buffer view now starts at title address `va` (0: not a buffer view).
+pub(crate) fn slot_address(game: usize, va: u64) {
+    if game >= ENTRIES || !on() {
+        return;
+    }
+    addresses()[game].store(va, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = slot_table() {
+        unsafe { *((t.1 + ENTRIES * 4) as *mut u64).add(game) = va };
+    }
+}
+
+pub(crate) fn slot_address_of(game: usize) -> u64 {
+    if game >= ENTRIES || !on() {
+        return 0;
+    }
+    addresses()[game].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A game slot got host slot `host` (views.rs, at every write and copy), and `twin` the raw twin
+/// of a buffer view that is not raw (None: the twin is the slot's own view, raw where a twin is
+/// read: constant-buffer views made raw, the title's raw buffer views).
+pub(crate) fn slot_mapped(game: usize, host: u32, twin: Option<u32>) {
+    if let Some(t) = slot_table().filter(|_| game < ENTRIES) {
+        unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
+        if twin_run() {
+            unsafe { *((t.1 + TWIN) as *mut u32).add(game) = twin.unwrap_or(host) };
+        }
+    }
+}
+
+/// The slot table's two runs for game slot `game`: (its host slot, its twin's), for tests.
+#[cfg(test)]
+pub(crate) fn slot_entries(game: usize) -> Option<(u32, u32)> {
+    let t = slot_table().filter(|_| game < ENTRIES && twin_run())?;
+    Some(unsafe { (*((t.1 + REMAP) as *const u32).add(game), *((t.1 + TWIN) as *const u32).add(game)) })
+}
+
+/// A game slot's view facts (views.rs): its buffer stride and integer-ness for the slot table.
+pub(crate) fn slot_facts(game: usize, f: &[u32]) {
+    let Some(t) = slot_table().filter(|_| game < ENTRIES) else { return };
+    let w = if f[0] & 0xff == 1 {
+        let (int, signed) = format_kind(f[4]);
+        (f[1] & ((1 << 30) - 1)) | (int as u32) << 31 | (signed as u32) << 30
+    } else {
+        0
+    };
+    unsafe { *((t.1 + STRIDES) as *mut u32).add(game) = w };
+}
+
+/// Whether a DXGI format is an integer one, and signed (the slot table's bits 31 and 30).
+fn format_kind(f: u32) -> (bool, bool) {
+    match f {
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => (true, false),
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => (true, true),
+        _ => (false, false),
+    }
+}
+
+#[cfg(test)]
+mod list_state_tests {
+    use super::ListState;
+
+    fn bound(st: &ListState) -> (Option<u64>, Option<u64>, usize) {
+        (st.table_of(1), super::get(&st.views, 2), st.consts.get(3).map_or(0, Vec::len))
+    }
+
+    #[test]
+    fn a_root_signature_change_keeps_every_root_argument_and_marks_them() {
+        let mut st = ListState::default();
+        st.signature(0x100);
+        st.table(1, 0xa0);
+        st.view(2, 0xb0);
+        st.constants(3, 2, [7u32, 8].as_ptr(), 0);
+        assert!(st.fresh(1) && st.fresh(2) && st.fresh(3) && !st.fresh(4), "bound since the signature");
+        // The same signature again (the game's graphics flush sets it at every pipeline): the
+        // places are the same, nothing is marked.
+        st.signature(0x100);
+        assert!(st.fresh(1) && st.fresh(2) && st.fresh(3));
+        // Another signature: the console clears nothing; each value is now carried.
+        st.signature(0x200);
+        assert_eq!(bound(&st), (Some(0xa0), Some(0xb0), 2));
+        assert!(!st.fresh(1) && st.carried(1) && st.carried(2) && st.carried(3) && !st.carried(4));
+        // Bound again under the new one: fresh.
+        st.table(1, 0xa8);
+        assert!(st.fresh(1) && !st.carried(1) && st.carried(2));
+        assert_eq!(st.table_of(1), Some(0xa8));
+    }
+
+    #[test]
+    fn binds_before_the_first_signature_are_carried_and_a_reset_clears_all() {
+        let mut st = ListState::default();
+        st.table(1, 0xa0);
+        assert!(st.fresh(1), "no signature yet: bound on the list");
+        st.signature(0x100);
+        assert!(st.carried(1), "bound under no signature: placed where the list's old map said");
+        st.reset();
+        assert_eq!(bound(&st), (None, None, 0));
+        assert!(!st.carried(1) && !st.fresh(1));
+        st.signature(0x100);
+        assert!(!st.carried(1), "never bound on this list is not carried");
+    }
+}

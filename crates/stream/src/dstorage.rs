@@ -1,0 +1,1575 @@
+//! DirectStorage's objects as the game calls them: the factory, files, status arrays and
+//! queues (exe: X-144, X-145, X-146), and requests (X-147, X-148), answered with positional
+//! reads and decoding on worker threads. A request's completion is its arrival.
+//!
+//! The objects are COM-shaped: a method table pointer first. Slots the game is not known to
+//! call stop by name.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use crate::bcpack;
+use host::inflate;
+
+type Hr = i32;
+const S_OK: Hr = 0;
+const E_NOINTERFACE: Hr = 0x8000_4002u32 as i32;
+const E_INVALIDARG: Hr = 0x8007_0057u32 as i32;
+const E_FAIL: Hr = 0x8000_4005u32 as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Guid(u32, u16, u16, [u8; 8]);
+
+// exe: X-144 (the interfaces the game asks for).
+pub const IID_FACTORY: Guid = Guid(0x62959d11, 0xd45f, 0x4884, [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae]);
+pub const IID_FILE: Guid = Guid(0x43704f9f, 0x27c6, 0x4a9f, [0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4]);
+pub const IID_STATUS: Guid = Guid(0xcd66d752, 0x2786, 0x44f7, [0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b]);
+pub const IID_QUEUE: Guid = Guid(0x3c02cb0c, 0xc050, 0x4195, [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5]);
+
+/// Option word bits. exe: X-148 (bits 0 and 22 at the plain builder); X-343 (the streamer's
+/// builder: chunk kinds 0-7 put the kind in bits 1-4, kinds 8-15 set bit 0, kinds 9 and 11-13 add
+/// bits 5-7); X-344 (bit 21, a page-list destination).
+const OPT_ZLIB: u64 = 1;
+const OPT_PAGES: u64 = 1 << 21;
+const OPT_MEMORY: u64 = 1 << 22;
+
+/// The request as the game passes it, 0x48 bytes. exe: X-147.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub options: u64,
+    pub dest: u64,
+    pub dest_page_offset: u64,
+    pub dest_size: u32,
+    _pad0: u32,
+    pub source: u64,
+    pub offset: u64,
+    pub source_size: u32,
+    pub intermediate_size: u32,
+    pub tag: u64,
+    pub name: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<Request>() == 0x48);
+
+#[cfg(test)]
+impl Request {
+    pub(crate) fn to_page_list(options: u64, list: u64, page_offset: u64, dest_size: u32, source: u64, source_size: u32) -> Request {
+        Request { options, dest: list, dest_page_offset: page_offset, dest_size, _pad0: 0, source, offset: 0, source_size, intermediate_size: 0, tag: 0, name: 0 }
+    }
+}
+
+/// One request on the calling thread (tests).
+#[cfg(test)]
+pub(crate) fn run_now(r: &Request) -> Hr {
+    run(r, &mut Vec::new())
+}
+
+// The method tables.
+
+/// A method-table slot nobody has seen the game call.
+macro_rules! slot_stop {
+    ($name:literal) => {{
+        // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
+        extern "system" fn f() -> Hr {
+            crate::stub_called($name);
+            host::stop!($name, 0x8000_4001u32 as Hr)
+        }
+        f as *const c_void
+    }};
+}
+
+#[repr(C)]
+struct Obj<T> {
+    vtbl: *const [*const c_void; 16],
+    refs: AtomicU32,
+    inner: T,
+}
+
+fn make<T>(vtbl: &'static VTable, inner: T) -> *mut c_void {
+    Box::into_raw(Box::new(Obj { vtbl: &vtbl.0, refs: AtomicU32::new(1), inner })).cast()
+}
+
+/// # Safety: `this` is an `Obj<T>` we made.
+unsafe fn obj<'a, T>(this: *mut c_void) -> &'a Obj<T> {
+    unsafe { &*this.cast::<Obj<T>>() }
+}
+
+struct VTable([*const c_void; 16]);
+unsafe impl Sync for VTable {}
+unsafe impl Send for VTable {}
+
+/// A method table through the call listener (`host::listen_table`).
+fn listened(name: &str, v: [*const c_void; 16]) -> VTable {
+    let mut u = v.map(|p| p as usize);
+    host::listen_table(name, &mut u);
+    VTable(u.map(|p| p as *const c_void))
+}
+
+extern "system" fn query<T>(this: *mut c_void, _riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    host::stub!("stream: QueryInterface on a DirectStorage object (answered with itself)");
+    unsafe {
+        (*this.cast::<Obj<T>>()).refs.fetch_add(1, Ordering::Relaxed);
+        *out = this;
+    }
+    S_OK
+}
+
+extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
+    unsafe { obj::<T>(this) }.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+extern "system" fn release<T>(this: *mut c_void) -> u32 {
+    let left = unsafe { obj::<T>(this) }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        drop(unsafe { Box::from_raw(this.cast::<Obj<T>>()) });
+    }
+    left
+}
+
+// The factory. exe: X-144: +0x10 Release, +0x20 OpenFile, +0x28 CreateStatusArray,
+// +0x40 the staging size, +0x50 CreateQueue.
+
+struct Factory {
+    staging: AtomicU32,
+}
+
+static FACTORY_VT: OnceLock<VTable> = OnceLock::new();
+static FILE_VT: OnceLock<VTable> = OnceLock::new();
+static STATUS_VT: OnceLock<VTable> = OnceLock::new();
+static QUEUE_VT: OnceLock<VTable> = OnceLock::new();
+
+fn factory_vt() -> &'static VTable {
+    FACTORY_VT.get_or_init(|| {
+        listened("dstorage factory", [
+            query::<Factory> as *const c_void,
+            add_ref::<Factory> as *const c_void,
+            release::<Factory> as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x18"),
+            open_file as *const c_void,
+            create_status_array as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x30"),
+            slot_stop!("stream: DirectStorage factory slot +0x38"),
+            set_staging_size as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x48"),
+            create_queue as *const c_void,
+            slot_stop!("stream: DirectStorage factory slot +0x58"),
+            slot_stop!("stream: DirectStorage factory slot +0x60"),
+            slot_stop!("stream: DirectStorage factory slot +0x68"),
+            slot_stop!("stream: DirectStorage factory slot +0x70"),
+            slot_stop!("stream: DirectStorage factory slot +0x78"),
+        ])
+    })
+}
+
+/// `DStorageGetFactory(riid, out)`. exe: X-144.
+pub extern "system" fn get_factory(riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if riid.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    if unsafe { *riid } != IID_FACTORY {
+        host::log!("stream: DStorageGetFactory asked for {:?}", unsafe { *riid });
+        return E_NOINTERFACE;
+    }
+    unsafe { *out = make(factory_vt(), Factory { staging: AtomicU32::new(0) }) };
+    S_OK
+}
+
+extern "system" fn set_staging_size(this: *mut c_void, bytes: u32) -> Hr {
+    // The console's staging buffer bounds compressed bytes in flight; ours reads straight into
+    // each worker's own buffer, so the figure is kept and logged only.
+    unsafe { obj::<Factory>(this) }.inner.staging.store(bytes, Ordering::Relaxed);
+    host::log!("stream: DirectStorage staging size {bytes} bytes (kept, not used)");
+    S_OK
+}
+
+// Files.
+
+pub struct DsFile {
+    file: File,
+    /// The file's name (the pending-request dump).
+    path: String,
+    /// The identity a repeated request is told by.
+    id: u64,
+    /// A pack of stored ray-tracing structures (`*_bvh*`): counted apart for gate 3, since
+    /// they stream through the pool and its budget even when `rt` rebuilds from descriptions.
+    bvh: bool,
+}
+
+static BVH_REQUESTS: host::Counter = host::Counter::new("stream: requests from stored ray-tracing structure packs");
+static BVH_BYTES: host::Counter = host::Counter::new("stream: bytes read from stored ray-tracing structure packs");
+
+fn file_vt() -> &'static VTable {
+    FILE_VT.get_or_init(|| {
+        let mut v = [slot_stop!("stream: DirectStorage file slot past +0x10"); 16];
+        v[0] = query::<DsFile> as *const c_void;
+        v[1] = add_ref::<DsFile> as *const c_void;
+        v[2] = release::<DsFile> as *const c_void;
+        // DirectStorage's IDStorageFile order (inferred for the console's interface): Close,
+        // GetFileInformation, GetHandle.
+        v[3] = file_close as *const c_void;
+        v[4] = file_information as *const c_void;
+        v[5] = file_handle as *const c_void;
+        listened("dstorage file", v)
+    })
+}
+
+/// The game's package paths, `G:\...`, are the game folder.
+fn host_path(wide: &[u16]) -> PathBuf {
+    let s = std::ffi::OsString::from_wide(wide).to_string_lossy().into_owned();
+    match s.get(..3) {
+        Some(p) if p.eq_ignore_ascii_case("g:\\") => host::paths::game_dir().join(&s[3..]),
+        _ => {
+            // ponytail: one rule here; host owns the full path rules once it has them.
+            host::stub!("stream: a DirectStorage path outside G: opened as given");
+            PathBuf::from(s)
+        }
+    }
+}
+
+static FILE_CLOSES: host::Counter = host::Counter::new("stream: DirectStorage files closed by the game (the handle kept until the last request on it and the last release)");
+
+/// File +0x18 Close: requests in flight keep their reference, so the handle goes with the last
+/// release; nothing new should come for the file (counted).
+extern "system" fn file_close(_this: *mut c_void) {
+    FILE_CLOSES.hit();
+}
+
+/// BY_HANDLE_FILE_INFORMATION, as Windows lays it out (52 bytes).
+const _: () = assert!(std::mem::size_of::<FileInformation>() == 52);
+#[repr(C)]
+#[derive(Default)]
+pub struct FileInformation {
+    attributes: u32,
+    created: [u32; 2],
+    accessed: [u32; 2],
+    written: [u32; 2],
+    volume: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+/// File +0x20 GetFileInformation(BY_HANDLE_FILE_INFORMATION*): attributes, times and size
+/// of the handle's file (volume serial, link count and file index 0: std does not give them).
+extern "system" fn file_information(this: *mut c_void, info: *mut FileInformation) -> Hr {
+    if info.is_null() {
+        return E_INVALIDARG;
+    }
+    use std::os::windows::fs::MetadataExt;
+    let ft = |t: u64| [t as u32, (t >> 32) as u32];
+    let f = &unsafe { obj::<DsFile>(this) }.inner;
+    match f.file.metadata() {
+        Ok(m) => {
+            let size = m.file_size();
+            unsafe {
+                info.write_unaligned(FileInformation { attributes: m.file_attributes(), created: ft(m.creation_time()), accessed: ft(m.last_access_time()), written: ft(m.last_write_time()), size_high: (size >> 32) as u32, size_low: size as u32, links: 1, ..Default::default() });
+            }
+            S_OK
+        }
+        Err(e) => e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32),
+    }
+}
+
+/// File +0x28 GetHandle: the Win32 handle (the file's own; the game must not close it).
+extern "system" fn file_handle(this: *mut c_void) -> *mut c_void {
+    use std::os::windows::io::AsRawHandle;
+    unsafe { obj::<DsFile>(this) }.inner.file.as_raw_handle()
+}
+
+extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if path.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() && unsafe { *riid } != IID_FILE {
+        return E_NOINTERFACE;
+    }
+    let wide = unsafe {
+        let mut n = 0;
+        while *path.add(n) != 0 {
+            n += 1;
+        }
+        std::slice::from_raw_parts(path, n)
+    };
+    let p = host_path(wide);
+    let bvh = p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("_bvh"));
+    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+    match File::open(&p) {
+        Ok(file) => {
+            unsafe { *out = make(file_vt(), DsFile { file, path: p.to_string_lossy().into_owned(), id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
+            // Lane A's archive record (VICTORY_ARCHIVE_LOG=1; .rpf paths only): the file object
+            // the game passes as a request's source is the handle.
+            host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), true, 0);
+            host::archlog::open("dstorage", &p.to_string_lossy(), unsafe { *out } as usize, true, 0);
+            S_OK
+        }
+        Err(e) => {
+            host::log!("stream: DirectStorage OpenFile {}: {e}", p.display());
+            let hr = e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32);
+            host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), false, hr as u32);
+            host::archlog::open("dstorage", &p.to_string_lossy(), 0, false, hr as u32);
+            hr
+        }
+    }
+}
+
+// Status arrays. exe: X-146: +0x10 Release, +0x18 IsComplete(index).
+
+pub struct StatusArray {
+    done: Vec<AtomicBool>,
+    hr: Vec<AtomicI32>,
+    /// Per entry, how many statuses the game has enqueued on it: a status sets its entry only
+    /// while it is the last one enqueued there, so an older batch's completion never marks a
+    /// newer batch's entry done early (the game puts every batch of a queue on entry 0).
+    generation: Vec<AtomicU64>,
+}
+
+fn status_vt() -> &'static VTable {
+    STATUS_VT.get_or_init(|| {
+        let mut v = [slot_stop!("stream: DirectStorage status array slot past +0x20"); 16];
+        v[0] = query::<Arc<StatusArray>> as *const c_void;
+        v[1] = add_ref::<Arc<StatusArray>> as *const c_void;
+        v[2] = release::<Arc<StatusArray>> as *const c_void;
+        v[3] = is_complete as *const c_void;
+        v[4] = get_hresult as *const c_void;
+        listened("dstorage status array", v)
+    })
+}
+
+extern "system" fn create_status_array(_this: *mut c_void, capacity: u32, _name: *const u8, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if out.is_null() || capacity == 0 {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() && unsafe { *riid } != IID_STATUS {
+        return E_NOINTERFACE;
+    }
+    let n = capacity as usize;
+    // A fresh entry reads as complete with no error, as nothing is pending on it.
+    let arr = StatusArray {
+        done: (0..n).map(|_| AtomicBool::new(true)).collect(),
+        hr: (0..n).map(|_| AtomicI32::new(S_OK)).collect(),
+        generation: (0..n).map(|_| AtomicU64::new(0)).collect(),
+    };
+    unsafe { *out = make(status_vt(), Arc::new(arr)) };
+    S_OK
+}
+
+extern "system" fn is_complete(this: *mut c_void, index: u32) -> u32 {
+    let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
+    a.done.get(index as usize).map_or(1, |d| u32::from(d.load(Ordering::Acquire)))
+}
+
+extern "system" fn get_hresult(this: *mut c_void, index: u32) -> Hr {
+    host::stub!("stream: DirectStorage status array +0x20 (no call to it was found in the exe)");
+    crate::stub_called("DirectStorage status array +0x20 (GetHResult)");
+    let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
+    a.hr.get(index as usize).map_or(E_INVALIDARG, |h| h.load(Ordering::Acquire))
+}
+
+// Queues. exe: X-145: +0x18 EnqueueRequest, +0x20 EnqueueStatus, +0x30 Submit, +0x40 at
+// destroy (taken as Close), +0x10 Release.
+
+/// What the queue still waits on: requests in enqueue order, by sequence number.
+struct Order {
+    next: u64,
+    /// Every request below this has finished.
+    low: u64,
+    /// Finished requests at or above `low`.
+    above: BTreeSet<u64>,
+    /// Statuses waiting for every request before their sequence number: (sequence, array,
+    /// entry, the entry's generation when enqueued).
+    statuses: VecDeque<(u64, Arc<StatusArray>, u32, u64)>,
+    /// The first failure since the last status, reported by the next one.
+    failed: Hr,
+    /// Archive reads on record (host::archlog), by sequence: told when their status is set.
+    logged: BTreeMap<u64, u64>,
+    /// Every request not finished: its description, when enqueued, when submitted.
+    open: BTreeMap<u64, (Request, std::time::Instant, Option<std::time::Instant>)>,
+    /// Fences to signal once every request before their sequence number has finished:
+    /// (sequence, the game's fence object, held by a reference, value).
+    signals: VecDeque<(u64, usize, u64)>,
+    /// Cancels: requests enqueued before the first number whose tag & mask == value finish
+    /// without running, E_ABORT.
+    cancels: Vec<(u64, u64, u64)>,
+}
+
+pub struct Queue {
+    /// (sequence, request, its archive record number or 0). Locked before `order` (enqueue).
+    pending: Arc<Mutex<Vec<(u64, Request, u64)>>>,
+    order: Arc<Mutex<Order>>,
+}
+
+fn queue_vt() -> &'static VTable {
+    QUEUE_VT.get_or_init(|| {
+        let mut v = [slot_stop!("stream: DirectStorage queue slot past +0x40"); 16];
+        v[0] = query::<Queue> as *const c_void;
+        v[1] = add_ref::<Queue> as *const c_void;
+        v[2] = release::<Queue> as *const c_void;
+        v[3] = enqueue_request as *const c_void;
+        v[4] = enqueue_status as *const c_void;
+        // DirectStorage's order: EnqueueSignal, Submit, CancelRequestsWithTag.
+        v[5] = enqueue_signal as *const c_void;
+        v[6] = submit as *const c_void;
+        v[7] = cancel_with_tag as *const c_void;
+        v[8] = close as *const c_void;
+        listened("dstorage queue", v)
+    })
+}
+
+extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if !riid.is_null() && unsafe { *riid } != IID_QUEUE {
+        return E_NOINTERFACE;
+    }
+    let order = Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new(), open: BTreeMap::new(), signals: VecDeque::new(), cancels: Vec::new() };
+    let q = Queue { pending: Arc::new(Mutex::new(Vec::new())), order: Arc::new(Mutex::new(order)) };
+    QUEUES.lock().unwrap().push((Arc::downgrade(&q.order), Arc::downgrade(&q.pending)));
+    unsafe { *out = make(queue_vt(), q) };
+    S_OK
+}
+
+extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let r = unsafe { *req };
+    let mut log = 0;
+    if r.options & OPT_MEMORY == 0 && r.source != 0 {
+        if host::archlog::name(r.source as usize).is_some() {
+            log = host::archlog::read("dstorage", r.source as usize, Some(r.offset), u64::from(r.source_size), r.dest as usize, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+        }
+        let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
+        note_request(f.id, r.offset, u64::from(r.source_size));
+        // The file is held until the request finishes (the game may release it meanwhile).
+        add_ref::<DsFile>(r.source as *mut c_void);
+        if f.bvh {
+            BVH_REQUESTS.hit();
+            BVH_BYTES.add(u64::from(r.source_size));
+        }
+    }
+    // The sequence is taken and the request made pending under the pending lock: a Submit on
+    // another thread between the two would leave the request for a later Submit while a status
+    // enqueued after it already waits on it (the game then waits on that status for good).
+    let mut pending = q.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = {
+        let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
+        o.next += 1;
+        let s = o.next - 1;
+        if log != 0 {
+            o.logged.insert(s, log);
+        }
+        o.open.insert(s, (r, std::time::Instant::now(), None));
+        s
+    };
+    pending.push((seq, r, log));
+    if ENQUEUED.hit() == 1 {
+        host::meter::boot("the first DirectStorage request enqueued");
+    }
+}
+
+extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let a = unsafe { obj::<Arc<StatusArray>>(array) }.inner.clone();
+    let Some(gen) = a.generation.get(index as usize) else {
+        host::log!("stream: a DirectStorage status enqueued on entry {index} of an array of {}", a.done.len());
+        return;
+    };
+    // Under the queue's order lock, so the entry, its generation and `at` agree with the requests
+    // enqueued before it.
+    let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
+    let g = gen.fetch_add(1, Ordering::AcqRel) + 1;
+    a.done[index as usize].store(false, Ordering::Release);
+    let at = o.next;
+    o.statuses.push_back((at, a, index, g));
+    STATUSES.hit();
+    settle(&mut o);
+}
+
+static SIGNALS: host::Counter = host::Counter::new("stream: DirectStorage fence signals enqueued (signalled once every earlier request has finished)");
+static CANCELS: host::Counter = host::Counter::new("stream: DirectStorage cancels by tag");
+static CANCELLED: host::Counter = host::Counter::new("stream: DirectStorage requests cancelled by tag (finished unrun, E_ABORT)");
+const E_ABORT: Hr = 0x8000_4004u32 as Hr;
+
+/// Queue +0x28 EnqueueSignal(fence, value): the game's fence (gfx's object: slot 1 AddRef,
+/// 2 Release, 10 Signal) signalled on the processor once everything enqueued before it is
+/// done, in queue order with the statuses.
+extern "system" fn enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
+    if fence.is_null() {
+        host::log!("stream: a DirectStorage signal on no fence");
+        return;
+    }
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    unsafe { com_call::<extern "system" fn(*mut c_void) -> u32>(fence, 1)(fence) };
+    let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
+    let at = o.next;
+    o.signals.push_back((at, fence as usize, value));
+    SIGNALS.hit();
+    settle(&mut o);
+}
+
+/// Queue +0x38 CancelRequestsWithTag(mask, value): requests enqueued so far whose tag & mask is
+/// value and that have not run finish unrun, reported E_ABORT by their statuses.
+extern "system" fn cancel_with_tag(this: *mut c_void, mask: u64, value: u64) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
+    let before = o.next;
+    o.cancels.push((before, mask, value));
+    CANCELS.hit();
+}
+
+/// Slot `k` of a COM object's table.
+///
+/// # Safety
+/// `obj` is a live COM object whose slot `k` has type `F`.
+unsafe fn com_call<F: Copy>(obj: *mut c_void, k: usize) -> F {
+    unsafe { std::mem::transmute_copy(&*(*(obj as *const *const *const c_void)).add(k)) }
+}
+
+extern "system" fn submit(this: *mut c_void) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let batch = std::mem::take(&mut *q.pending.lock().unwrap_or_else(|e| e.into_inner()));
+    {
+        let now = std::time::Instant::now();
+        let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
+        for (seq, ..) in &batch {
+            if let Some(x) = o.open.get_mut(seq) {
+                x.2 = Some(now);
+            }
+        }
+    }
+    let w = workers();
+    let mut jobs = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    for (seq, r, log) in batch {
+        jobs.push_back(Job::Request { seq, req: r, order: q.order.clone(), log });
+    }
+    drop(jobs);
+    w.ready.notify_all();
+}
+
+extern "system" fn close(this: *mut c_void) {
+    let q = &unsafe { obj::<Queue>(this) }.inner;
+    let n = q.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
+    if n > 0 {
+        // Submitted now: their bytes land and the statuses after them settle, never left pending.
+        CLOSED_PENDING.add(n as u64);
+        submit(this);
+    }
+}
+
+/// A status at `at` set while a request before it is still open (an independent check of
+/// `low`, from the open requests).
+fn status_early(at: u64, open: &BTreeMap<u64, (Request, std::time::Instant, Option<std::time::Instant>)>) -> Option<String> {
+    open.range(..at).next().map(|(&seq, _)| format!("the status after request {} set while request {seq} is open", at.wrapping_sub(1)))
+}
+
+/// Statuses whose requests have all finished become complete, in queue order.
+fn settle(o: &mut Order) {
+    while o.above.first() == Some(&o.low) {
+        o.above.pop_first();
+        o.low += 1;
+    }
+    while o.statuses.front().is_some_and(|s| s.0 <= o.low) {
+        let (at, a, i, g) = o.statuses.pop_front().unwrap();
+        contract!("stream: a DirectStorage status is set only once every request before it has finished", status_early(at, &o.open));
+        if a.generation[i as usize].load(Ordering::Acquire) == g {
+            a.hr[i as usize].store(o.failed, Ordering::Release);
+            a.done[i as usize].store(true, Ordering::Release);
+            if STATUSES_SET.hit() == 1 {
+                host::meter::boot("the first DirectStorage status set");
+            }
+        } else {
+            // The game enqueued a newer status on this entry: that one sets it, when its own
+            // requests are done (the older batch's are done by then too: queue order).
+            SUPERSEDED.hit();
+        }
+        // The archive reads this status covers: the game can see them from now on.
+        let covered: Vec<u64> = o.logged.range(..at).map(|(&s, _)| s).collect();
+        for s in covered {
+            let n = o.logged.remove(&s).unwrap();
+            host::archlog::settled(n, &format!("status array slot {i} set (hr {:#x})", o.failed));
+        }
+        o.failed = S_OK;
+    }
+    while o.signals.front().is_some_and(|s| s.0 <= o.low) {
+        let (_, fence, value) = o.signals.pop_front().unwrap();
+        let fence = fence as *mut c_void;
+        unsafe {
+            let hr = com_call::<extern "system" fn(*mut c_void, u64) -> Hr>(fence, 10)(fence, value);
+            if hr < 0 {
+                host::log!("stream: a DirectStorage fence signal to {value} failed: {hr:#x}");
+            }
+            com_call::<extern "system" fn(*mut c_void) -> u32>(fence, 2)(fence);
+        }
+    }
+}
+
+// Workers: one request a thread, half as many threads as the processor has, at normal
+// priority (the console's DirectStorage does not run below the title: below normal, a batch the
+// game waits on sat behind the game's busy threads until Windows' starvation boost, seconds).
+// Requests go first; stream tasks (conversions) take at most half the workers, so a request
+// never waits behind them for a worker.
+
+enum Job {
+    /// `log`: the request's archive record number (host::archlog), 0 for none.
+    Request { seq: u64, req: Request, order: Arc<Mutex<Order>>, log: u64 },
+    /// Other stream work kept off the game's threads (a texture's levels converted when its
+    /// description came after its bytes).
+    Task(Box<dyn FnOnce() + Send>),
+}
+
+/// Runs `f` on a stream worker.
+pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
+    let w = workers();
+    w.jobs.lock().unwrap().push_back(Job::Task(f));
+    w.ready.notify_one();
+}
+
+struct Workers {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+    n: usize,
+}
+
+/// Stream tasks running now (changed under the jobs lock).
+static TASKS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The next job, under the jobs lock: the first request, else a task while fewer than half the
+/// workers run tasks.
+fn next_job(q: &mut VecDeque<Job>, n: usize) -> Option<Job> {
+    let k = q.iter().position(|j| matches!(j, Job::Request { .. }));
+    let k = k.or_else(|| (!q.is_empty() && TASKS_RUNNING.load(Ordering::Relaxed) < (n / 2).max(1)).then_some(0))?;
+    let j = q.remove(k)?;
+    if matches!(j, Job::Task(_)) {
+        TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(j)
+}
+
+static WORKERS: OnceLock<&'static Workers> = OnceLock::new();
+/// Each worker's job now: (its queue's order, sequence, since); queue 0 a stream task.
+static RUNNING: [Mutex<Option<(usize, u64, std::time::Instant)>>; 64] = [const { Mutex::new(None) }; 64];
+/// Every queue made, for the pending-request dump.
+static QUEUES: Mutex<Vec<(std::sync::Weak<Mutex<Order>>, std::sync::Weak<Mutex<Vec<(u64, Request, u64)>>>)>> = Mutex::new(Vec::new());
+static ENQUEUED: host::Counter = host::Counter::new("stream: DirectStorage requests enqueued");
+static FINISHED: host::Counter = host::Counter::new("stream: DirectStorage requests finished (arrived or failed)");
+static STATUSES: host::Counter = host::Counter::new("stream: DirectStorage statuses enqueued");
+static SUPERSEDED: host::Counter = host::Counter::new("stream: DirectStorage statuses whose entry the game enqueued again before they settled (the newer one sets it)");
+static CLOSED_PENDING: host::Counter = host::Counter::new("stream: DirectStorage requests submitted at their queue's close (enqueued, never submitted)");
+static STATUSES_SET: host::Counter = host::Counter::new("stream: DirectStorage statuses set complete");
+
+/// With the run's files (host::on_write: exit, stop, crash, stall): every DirectStorage request
+/// not finished, by queue (file, offset, length, destination kind, compression, age, what it
+/// waits on), and each worker's job. Tries the locks only (a stopped thread may hold one).
+pub fn write_pending() {
+    let now = std::time::Instant::now();
+    let jobs = WORKERS.get().and_then(|w| w.jobs.try_lock().ok().map(|j| (j.len(), j.iter().filter(|x| matches!(x, Job::Request { .. })).count())));
+    host::log!("PENDING stream: requests enqueued {}, finished {}; statuses enqueued {}, set {}; worker queue {}", ENQUEUED.get(), FINISHED.get(), STATUSES.get(), STATUSES_SET.get(), jobs.map_or("locked".to_string(), |(n, r)| format!("{n} jobs ({r} requests)")));
+    for (k, slot) in RUNNING.iter().enumerate() {
+        if let Some((q, seq, since)) = slot.try_lock().ok().and_then(|g| *g) {
+            let what = if q == 0 { "a stream task".to_string() } else { format!("request {seq} of queue {q:#x}") };
+            host::log!("PENDING stream: worker {k} on {what} for {:.1} s", (now - since).as_secs_f64());
+        }
+    }
+    let Ok(qs) = QUEUES.try_lock() else {
+        return host::log!("PENDING stream: the queue list is locked");
+    };
+    for (order, pending) in qs.iter() {
+        let Some(order) = order.upgrade() else { continue };
+        let unsubmitted = pending.upgrade().and_then(|p| p.try_lock().ok().map(|p| p.len()));
+        let Ok(o) = order.try_lock() else {
+            host::log!("PENDING stream: queue {:#x} locked", Arc::as_ptr(&order) as usize);
+            continue;
+        };
+        if o.open.is_empty() && o.statuses.is_empty() {
+            continue;
+        }
+        let first_status = o.statuses.front().map_or("none".to_string(), |s| format!("at {}", s.0));
+        host::log!(
+            "PENDING stream: queue {:#x}: next {}, low {}, finished above low {}, statuses waiting {} (first {first_status}), not finished {}, enqueued but not submitted {}",
+            Arc::as_ptr(&order) as usize,
+            o.next,
+            o.low,
+            o.above.len(),
+            o.statuses.len(),
+            o.open.len(),
+            unsubmitted.map_or("locked".to_string(), |n| n.to_string())
+        );
+        for (seq, (r, enq, sub)) in o.open.iter().take(64) {
+            let source = if r.options & OPT_MEMORY != 0 {
+                format!("memory {:#x}", r.source)
+            } else if r.source != 0 {
+                let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
+                format!("{} at {:#x}", f.path, r.offset)
+            } else {
+                "no source".to_string()
+            };
+            let dest = if r.options & OPT_PAGES != 0 { format!("page list {:#x} +{:#x}", r.dest, r.dest_page_offset & 0xffff) } else { format!("address {:#x}", r.dest) };
+            let codec = if r.options & OPT_ZLIB != 0 { "zlib".to_string() } else if r.options >> 1 & 15 != 0 { format!("BCPack BC{}", r.options >> 1 & 15) } else { "plain".to_string() };
+            let state = match sub {
+                None => "enqueued, not submitted".to_string(),
+                Some(t) => {
+                    let on = RUNNING.iter().position(|s| s.try_lock().ok().is_some_and(|g| g.is_some_and(|(q, x, _)| q == Arc::as_ptr(&order) as usize && x == *seq)));
+                    match on {
+                        Some(k) => format!("running on worker {k} (submitted {:.1} s ago)", (now - *t).as_secs_f64()),
+                        None => format!("submitted {:.1} s ago, waiting for a worker", (now - *t).as_secs_f64()),
+                    }
+                }
+            };
+            host::log!("PENDING stream:   request {seq}: {source}, {} -> {} bytes, {dest}, {codec}, options {:#x}, age {:.1} s, {state}", r.source_size, r.dest_size, r.options, (now - *enq).as_secs_f64());
+        }
+    }
+}
+static ARRIVALS: host::Counter = host::Counter::new("stream: requests arrived");
+static ARRIVED_BYTES: host::Counter = host::Counter::new("stream: bytes arrived");
+static FAILED: host::Counter = host::Counter::new("stream: requests failed");
+static PANICKED: host::Counter = host::Counter::new("stream: requests whose work panicked (failed, the queue goes on)");
+
+fn workers() -> &'static Workers {
+    WORKERS.get_or_init(|| {
+        let n = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2);
+        let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new(), n }));
+        for k in 0..n {
+            std::thread::Builder::new()
+                .name(format!("stream worker {k}"))
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    loop {
+                        let job = {
+                            let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(j) = next_job(&mut q, w.n) {
+                                    // Marked running before the jobs lock goes, and cleared under
+                                    // the order lock once finished: a request is always queued,
+                                    // running or finished (the pending dump and the tests read it).
+                                    if let Some(slot) = RUNNING.get(k) {
+                                        let mark = match &j {
+                                            Job::Request { seq, order, .. } => (Arc::as_ptr(order) as usize, *seq),
+                                            Job::Task(_) => (0, 0),
+                                        };
+                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((mark.0, mark.1, std::time::Instant::now()));
+                                    }
+                                    break j;
+                                }
+                                q = w.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let (seq, req, order, log) = match job {
+                            Job::Request { seq, req, order, log } => (seq, req, order, log),
+                            Job::Task(f) => {
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                                    PANICKED.hit();
+                                }
+                                if let Some(slot) = RUNNING.get(k) {
+                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                }
+                                // Under the jobs lock, so a worker that saw the task limit full
+                                // is waiting when the wake comes.
+                                drop(w.jobs.lock().map(|_| TASKS_RUNNING.fetch_sub(1, Ordering::Relaxed)));
+                                w.ready.notify_all();
+                                continue;
+                            }
+                        };
+                        let me = k;
+                        let cancelled = order.lock().unwrap_or_else(|e| e.into_inner()).cancels.iter().any(|&(before, mask, value)| seq < before && req.tag & mask == value);
+                        // A panic in a request fails it (named), never loses its sequence number.
+                        let hr = if cancelled {
+                            CANCELLED.hit();
+                            E_ABORT
+                        } else {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &mut buf))).unwrap_or_else(|_| {
+                                PANICKED.hit();
+                                E_FAIL
+                            })
+                        };
+                        if req.options & OPT_MEMORY == 0 && req.source != 0 {
+                            release::<DsFile>(req.source as *mut c_void);
+                        }
+                        if log != 0 {
+                            // The bytes in place (or not): before any status is set.
+                            let head = (hr == S_OK && req.options & OPT_PAGES == 0 && req.dest_size > 0).then(|| unsafe { std::slice::from_raw_parts(req.dest as *const u8, (req.dest_size as usize).min(16)) });
+                            host::archlog::done(log, if hr == S_OK { u64::from(req.dest_size) } else { 0 }, &format!("request finished (hr {hr:#x})"), head);
+                        }
+                        let mut o = order.lock().unwrap_or_else(|e| e.into_inner());
+                        if hr != S_OK {
+                            FAILED.hit();
+                            if o.failed == S_OK {
+                                o.failed = hr;
+                            }
+                        }
+                        o.above.insert(seq);
+                        o.open.remove(&seq);
+                        if let Some(slot) = RUNNING.get(me) {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        }
+                        FINISHED.hit();
+                        settle(&mut o);
+                    }
+                })
+                .expect("a stream worker thread");
+        }
+        w
+    })
+}
+
+/// One request: read its source, decode as its options ask, write its destination.
+fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
+    let src_len = r.source_size as usize;
+    let src: &[u8] = if r.options & OPT_MEMORY != 0 {
+        // SAFETY: the game's own memory, `source_size` bytes at `source`.
+        unsafe { std::slice::from_raw_parts(r.source as *const u8, src_len) }
+    } else {
+        if r.source == 0 {
+            host::log!("stream: a DirectStorage request with no source file");
+            return E_INVALIDARG;
+        }
+        let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
+        buf.resize(src_len, 0);
+        if let Err(e) = read_at(&f.file, buf, r.offset) {
+            host::log!("stream: a DirectStorage read of {src_len} bytes at {:#x} failed: {e}", r.offset);
+            return E_FAIL;
+        }
+        buf
+    };
+    let n = r.dest_size as usize;
+    if r.options & OPT_PAGES != 0 {
+        return to_pages(r, src, n);
+    }
+    // SAFETY: the game's destination, `dest_size` bytes at `dest`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(r.dest as *mut u8, n) };
+    let hr = decode(r.options, src, dst);
+    if hr == S_OK {
+        ARRIVALS.hit();
+        ARRIVED_BYTES.add(n as u64);
+        crate::wire::arrived_at(r.dest, n as u64);
+    }
+    hr
+}
+
+/// A page-list destination: `dest` points at the game's page values, one per 64 KiB, and the
+/// bytes start at the low 16 bits of `dest_page_offset` in the first page. exe: X-141 (the page
+/// table's values); X-344, X-345 (the destination is a page-table entry; the u16 at +0x10 is the
+/// address's offset in its 64 KiB tile).
+fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
+    if n == 0 {
+        ARRIVALS.hit();
+        return S_OK;
+    }
+    let off = (r.dest_page_offset & 0xffff) as usize;
+    let count = (off + n).div_ceil(mem::PAGE);
+    // SAFETY: the game's page list for this request, one u64 per page the bytes touch.
+    let pages = unsafe { std::slice::from_raw_parts(r.dest as *const u64, count) };
+    let mut at = Vec::with_capacity(count);
+    for &page in pages {
+        let Some(p) = mem::page_bytes(page) else {
+            host::log!("stream: a page-list request names page {page:#x}, which mem does not know");
+            return E_FAIL;
+        };
+        at.push(p);
+    }
+    if at.windows(2).all(|w| w[1] as usize == w[0] as usize + mem::PAGE) {
+        // The pages in a row in their section (the game's allocator hands out runs): decoded
+        // straight into mem's view of them.
+        // SAFETY: mem's view covers the pages; `off + n` stays inside them.
+        let dst = unsafe { std::slice::from_raw_parts_mut(at[0].add(off), n) };
+        let hr = decode(r.options, src, dst);
+        if hr != S_OK {
+            return hr;
+        }
+    } else {
+        SCATTERED.hit();
+        let hr = OUT.with_borrow_mut(|out| {
+            out.resize(n, 0);
+            let hr = decode(r.options, src, out);
+            let mut done = 0;
+            for (k, p) in at.iter().enumerate() {
+                let first = if k == 0 { off } else { 0 };
+                let len = (mem::PAGE - first).min(n - done);
+                // SAFETY: mem's view of the 64 KiB page; `first + len` stays inside it.
+                unsafe { std::ptr::copy_nonoverlapping(out.as_ptr().add(done), p.add(first), len) };
+                done += len;
+            }
+            hr
+        });
+        if hr != S_OK {
+            return hr;
+        }
+    }
+    ARRIVALS.hit();
+    ARRIVED_BYTES.add(n as u64);
+    crate::wire::arrived_pages(pages, off as u64, n as u64);
+    S_OK
+}
+
+static SCATTERED: host::Counter = host::Counter::new("stream: page-list requests over pages not in a row (decoded into a worker's buffer, then copied)");
+
+thread_local! {
+    /// A worker's decode buffer for page lists whose pages are not in a row, kept between requests.
+    static OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// The decoding a request's options ask for, into the whole destination.
+/// Gate 3's figures, by what a request asks for: requests, bytes in, bytes out. Index 0 a plain
+/// read, 1-7 BCPack of that BC format, 8 zlib.
+static BY_CODEC: [[host::Counter; 3]; 9] = {
+    macro_rules! c {
+        ($n:literal) => {
+            [
+                host::Counter::new(concat!("stream: requests, ", $n)),
+                host::Counter::new(concat!("stream: bytes in, ", $n)),
+                host::Counter::new(concat!("stream: bytes out, ", $n)),
+            ]
+        };
+    }
+    [c!("plain"), c!("BCPack BC1"), c!("BCPack BC2"), c!("BCPack BC3"), c!("BCPack BC4"), c!("BCPack BC5"), c!("BCPack BC6H"), c!("BCPack BC7"), c!("zlib")]
+};
+static TO_PAGES: host::Counter = host::Counter::new("stream: requests to a page list");
+static FROM_MEMORY: host::Counter = host::Counter::new("stream: requests from memory");
+static DECODE_US: host::Counter = host::Counter::new("stream: microseconds decoding, all workers");
+
+pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
+    let bc = (options >> 1 & 15) as u8;
+    let codec = if options & OPT_ZLIB != 0 { 8 } else { usize::from(bc.min(7)) };
+    let [n, bytes_in, bytes_out] = &BY_CODEC[codec];
+    n.hit();
+    bytes_in.add(src.len() as u64);
+    bytes_out.add(dst.len() as u64);
+    if options & OPT_PAGES != 0 {
+        TO_PAGES.hit();
+    }
+    if options & OPT_MEMORY != 0 {
+        FROM_MEMORY.hit();
+    }
+    let started = std::time::Instant::now();
+    let hr = decode_inner(options, bc, src, dst);
+    let us = started.elapsed().as_micros() as u64;
+    DECODE_US.add(us);
+    WORKER_US.with(|c| {
+        if let Some(c) = c {
+            c.add(us);
+        }
+    });
+    hr
+}
+
+thread_local! {
+    /// This worker's own decode time, so the scorecard shows how evenly the workers share it.
+    static WORKER_US: Option<&'static host::Counter> = std::thread::current().name().filter(|n| n.starts_with("stream worker")).map(|n| {
+        let name: &'static str = Box::leak(format!("stream: microseconds decoding, {n}").into_boxed_str());
+        &*Box::leak(Box::new(host::Counter::new(name)))
+    });
+}
+
+static LONGER_SOURCE: host::Counter = host::Counter::new("stream: uncompressed requests whose source is longer than the destination (the destination's length copied)");
+
+fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
+    // exe: X-343, X-597. The request builder sets bits 5-7 for chunk kinds 9 and 11-13 (zlib
+    // chunks of BC1, BC3, BC4, BC5 with a transform the platform's queue runs; the exe never
+    // names it). No chunk of the game's 57 texture files (about 1.03 million) is of those
+    // kinds (scratch\port\stream-lane-e.md), so this stays a loud stop.
+    if options >> 5 & 7 != 0 {
+        host::log!("stream: a request with transform {} (option bits 5-7), options {options:#x}", options >> 5 & 7);
+        return host::stop!("stream: a request asks for a transform in option bits 5-7 (no chunk of the game's texture files does)", E_FAIL);
+    }
+    if options & OPT_ZLIB == 0 && bc == 0 {
+        contract!("stream: a request decodes to its dest_size", crate::decoded_len("uncompressed", src.len(), dst.len()));
+    }
+    let r = match (options & OPT_ZLIB != 0, bc) {
+        (true, 0) => match inflate::zlib(src, dst) {
+            Ok((_, n)) => {
+                contract!("stream: a request decodes to its dest_size", crate::decoded_len("zlib", n, dst.len()));
+                if n == dst.len() { Ok(()) } else { Err("zlib: shorter than the destination".to_string()) }
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        // DirectStorage's own rule for an uncompressed request: the sizes match. A shorter
+        // source fails (never a silent partial success); a longer one is counted.
+        (false, 0) if src.len() < dst.len() => Err(format!("uncompressed: {} source bytes for a destination of {}", src.len(), dst.len())),
+        (false, 0) => {
+            if src.len() > dst.len() {
+                LONGER_SOURCE.hit();
+            }
+            dst.copy_from_slice(&src[..dst.len()]);
+            Ok(())
+        }
+        (false, bc) => match bcpack::Tables::get() {
+            Ok(t) => bcpack::decode(bc, src, dst, t).map_err(|e| e.to_string()),
+            Err(e) => {
+                host::log!("stream: {e}");
+                host::stop!("stream: BCPack tables", Err("the BCPack tables did not load".to_string()))
+            }
+        },
+        (true, _) => host::stop!("stream: a request asks for zlib and BCPack together", Err("zlib and BCPack together".to_string())),
+    };
+    match r {
+        Ok(()) => S_OK,
+        Err(e) => {
+            host::log!("stream: request (options {options:#x}, {} -> {} bytes) failed: {e}", src.len(), dst.len());
+            E_FAIL
+        }
+    }
+}
+
+// Repeated requests.
+
+static SEEN: Mutex<Option<HashSet<(u64, u64, u64)>>> = Mutex::new(None);
+static REPEATS: host::Counter = host::Counter::new("stream: repeated requests (same file, offset, length)");
+static REPEAT_BYTES: host::Counter = host::Counter::new("stream: bytes of repeated requests");
+static REQUESTS: host::Counter = host::Counter::new("stream: requests");
+
+/// Every request passes here once: (the file's identity, its offset, its source length).
+/// Returns whether it was asked for before.
+pub fn note_request(file: u64, offset: u64, len: u64) -> bool {
+    REQUESTS.hit();
+    let again = !SEEN.lock().unwrap().get_or_insert_with(HashSet::new).insert((file, offset, len));
+    if again {
+        REPEATS.hit();
+        REPEAT_BYTES.add(len);
+    }
+    again
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeat_is_counted() {
+        let before = REPEATS.get();
+        assert!(!note_request(1 << 40, 0x1000, 77));
+        assert!(!note_request(1 << 40, 0x1000, 78));
+        assert!(note_request(1 << 40, 0x1000, 77));
+        assert_eq!(REPEATS.get(), before + 1);
+        assert!(host::counters().iter().any(|(n, c)| n.starts_with("stream: repeated requests") && *c >= 1));
+    }
+
+    /// An uncompressed request: matching sizes copy; a shorter source fails; a longer one copies
+    /// the destination's length, counted.
+    #[test]
+    fn uncompressed_sizes_must_cover_the_destination() {
+        let src: Vec<u8> = (0..100u8).collect();
+        let mut dst = vec![0u8; 100];
+        assert_eq!(decode(0, &src, &mut dst), S_OK);
+        assert_eq!(dst, src);
+        let mut big = vec![7u8; 101];
+        assert_ne!(decode(0, &src, &mut big), S_OK, "a shorter source fails");
+        let longer = LONGER_SOURCE.get();
+        let mut small = vec![0u8; 50];
+        assert_eq!(decode(0, &src, &mut small), S_OK);
+        assert_eq!((&small[..], LONGER_SOURCE.get()), (&src[..50], longer + 1));
+    }
+
+    /// Calls a method-table slot of one of our objects as the game would.
+    unsafe fn slot(obj: *mut c_void, at: usize) -> *const c_void {
+        unsafe { (**obj.cast::<*const [*const c_void; 16]>())[at / 8] }
+    }
+
+    /// The game's sequence, through the method tables: factory, staging, file, status array,
+    /// queue, requests (plain from a file, zlib from a file, zlib from memory), status, submit,
+    /// poll. The status turns complete only after every request before it.
+    #[test]
+    fn the_games_sequence_end_to_end() {
+        // A zlib stream of 64 KiB: stored blocks, made here.
+        let data: Vec<u8> = (0..65536u32).map(|i| (i * 7 + i / 300) as u8).collect();
+        let mut z = vec![0x78, 0x01];
+        for (k, c) in data.chunks(65535).enumerate() {
+            z.push(u8::from(k == 1));
+            z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+            z.extend_from_slice(c);
+        }
+        z.extend_from_slice(&inflate::adler32(&data).to_be_bytes());
+        let mut file_bytes = b"0123456789".to_vec();
+        file_bytes.extend_from_slice(&z);
+        // The name marks it as a stored ray-tracing structure pack, so the gate-3 count fires.
+        let path = std::env::temp_dir().join(format!("stream-ds-test-{}_bvh4.bin", std::process::id()));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide_z();
+
+        unsafe {
+            let mut factory = std::ptr::null_mut();
+            assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
+            let staging: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(factory, 0x40));
+            assert_eq!(staging(factory, 32 << 20), S_OK);
+            let open: extern "system" fn(*mut c_void, *const u16, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x20));
+            let mut file = std::ptr::null_mut();
+            assert_eq!(open(factory, wide.as_ptr(), &IID_FILE, &mut file), S_OK);
+            let mk_status: extern "system" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
+            let mut status = std::ptr::null_mut();
+            assert_eq!(mk_status(factory, 1, b"fiDeviceDirectStorage\0".as_ptr(), &IID_STATUS, &mut status), S_OK);
+            let mk_queue: extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(mk_queue(factory, [0u64; 4].as_ptr().cast(), &IID_QUEUE, &mut queue), S_OK);
+
+            let enqueue: extern "system" fn(*mut c_void, *const Request) = std::mem::transmute(slot(queue, 0x18));
+            let enqueue_status: extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(slot(queue, 0x20));
+            let submit: extern "system" fn(*mut c_void) = std::mem::transmute(slot(queue, 0x30));
+            let is_complete: extern "system" fn(*mut c_void, u32) -> u32 = std::mem::transmute(slot(status, 0x18));
+
+            let mut plain = [0u8; 10];
+            let mut out1 = vec![0u8; 65536];
+            let mut out2 = vec![0u8; 65536];
+            let req = |options: u64, dest: *mut u8, dest_size: usize, source: u64, offset: u64, source_size: usize| Request {
+                options,
+                dest: dest as u64,
+                dest_page_offset: 0,
+                dest_size: dest_size as u32,
+                _pad0: 0,
+                source,
+                offset,
+                source_size: source_size as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: 0,
+            };
+            enqueue(queue, &req(0, plain.as_mut_ptr(), 10, file as u64, 0, 10));
+            enqueue(queue, &req(OPT_ZLIB, out1.as_mut_ptr(), 65536, file as u64, 10, z.len()));
+            enqueue(queue, &req(OPT_ZLIB | OPT_MEMORY, out2.as_mut_ptr(), 65536, z.as_ptr() as u64, 0, z.len()));
+            enqueue_status(queue, status, 0);
+            assert_eq!(is_complete(status, 0), 0, "complete before its requests were submitted");
+            submit(queue);
+            let t = std::time::Instant::now();
+            while is_complete(status, 0) == 0 {
+                assert!(t.elapsed().as_secs() < 10, "the status never completed");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(&plain, b"0123456789");
+            assert!(out1 == data && out2 == data);
+            let hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
+            assert_eq!(hr(status, 0), S_OK);
+            assert!(BVH_REQUESTS.get() >= 2 && BVH_BYTES.get() >= 10 + z.len() as u64);
+            // Gate 3's instruments fire: by codec, from memory, and each worker's own time.
+            assert!(BY_CODEC[8][0].get() >= 2 && BY_CODEC[8][2].get() >= 2 * 65536 && BY_CODEC[0][0].get() >= 1);
+            assert!(FROM_MEMORY.get() >= 1 && ARRIVALS.get() >= 3);
+            assert!(host::counters().iter().any(|(n, _)| n.starts_with("stream: microseconds decoding, stream worker")));
+
+            // A failing request is reported by the next status, and the queue goes on.
+            let mut short = vec![0u8; 100];
+            enqueue(queue, &req(OPT_ZLIB, short.as_mut_ptr(), 100, file as u64, 10, z.len()));
+            enqueue_status(queue, status, 0);
+            submit(queue);
+            while is_complete(status, 0) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(hr(status, 0), E_FAIL);
+            // Nothing of this queue is left open; the dump finds it settled.
+            let q = &obj::<Queue>(queue).inner;
+            assert!(q.order.lock().unwrap().open.is_empty() && q.pending.lock().unwrap().is_empty());
+            assert!(ENQUEUED.get() >= 4 && FINISHED.get() >= 4 && STATUSES_SET.get() >= 2);
+            enqueue(queue, &req(0, plain.as_mut_ptr(), 10, file as u64, 0, 10));
+            assert_eq!(q.order.lock().unwrap().open.len(), 1, "enqueued, not submitted: open");
+            write_pending();
+            enqueue_status(queue, status, 0);
+            submit(queue);
+            while is_complete(status, 0) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(q.order.lock().unwrap().open.is_empty());
+
+            for o in [queue, status, file, factory] {
+                let rel: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(o, 0x10));
+                rel(o);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+
+    /// The game's queue and status array, made through the factory as it makes them: (queue,
+    /// status, enqueue, enqueue status, submit, is complete, close).
+    #[allow(clippy::type_complexity)]
+    unsafe fn game_queue() -> (*mut c_void, *mut c_void, extern "system" fn(*mut c_void, *const Request), extern "system" fn(*mut c_void, *mut c_void, u32), extern "system" fn(*mut c_void), extern "system" fn(*mut c_void, u32) -> u32, extern "system" fn(*mut c_void)) {
+        unsafe {
+            let mut factory = std::ptr::null_mut();
+            assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
+            let mk_status: extern "system" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
+            let mut status = std::ptr::null_mut();
+            assert_eq!(mk_status(factory, 1, b"fiDeviceDirectStorage\0".as_ptr(), &IID_STATUS, &mut status), S_OK);
+            let mk_queue: extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(mk_queue(factory, [0u64; 4].as_ptr().cast(), &IID_QUEUE, &mut queue), S_OK);
+            (
+                queue,
+                status,
+                std::mem::transmute(slot(queue, 0x18)),
+                std::mem::transmute(slot(queue, 0x20)),
+                std::mem::transmute(slot(queue, 0x30)),
+                std::mem::transmute(slot(status, 0x18)),
+                std::mem::transmute(slot(queue, 0x40)),
+            )
+        }
+    }
+
+    /// Waits for entry 0 of `status`, a status on `queue`. A slow or loaded machine only delays
+    /// it (the workers run below normal and share the pool with other tests' tasks), so there is
+    /// no time limit on the completion itself. It fails at once when the completion is lost:
+    /// every request before the status finished and the entry not set, or a request neither
+    /// finished, queued nor running; and when no request of any queue finished for 120 s.
+    unsafe fn wait_complete(queue: *mut c_void, status: *mut c_void, is_complete: extern "system" fn(*mut c_void, u32) -> u32, what: &str) {
+        let order = unsafe { obj::<Queue>(queue) }.inner.order.clone();
+        let mut progress = (FINISHED.get(), std::time::Instant::now());
+        let mut looked = std::time::Instant::now();
+        while is_complete(status, 0) == 0 {
+            std::thread::yield_now();
+            if looked.elapsed() < std::time::Duration::from_millis(200) {
+                continue;
+            }
+            looked = std::time::Instant::now();
+            if FINISHED.get() != progress.0 {
+                progress = (FINISHED.get(), std::time::Instant::now());
+            }
+            assert!(progress.1.elapsed().as_secs() < 120, "{what}: no request of any queue finished for 120 s (the workers are stuck)");
+            // Under the order lock (settle and every finish run under it); the locks are let go
+            // before a failure, so a failing test never poisons the shared job queue.
+            let lost = {
+                let o = order.lock().unwrap_or_else(|e| e.into_inner());
+                if is_complete(status, 0) != 0 {
+                    break;
+                }
+                match o.statuses.front() {
+                    None => Some("lost completion: no status waiting and the entry not set".to_string()),
+                    Some(s) if s.0 <= o.low => Some(format!("lost completion: every request before the status finished (low {}), the entry not set", o.low)),
+                    Some(_) => {
+                        let jobs = workers().jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        o.open.keys().find(|&&seq| {
+                            let queued = jobs.iter().any(|j| matches!(j, Job::Request { seq: s, order: q, .. } if *s == seq && Arc::ptr_eq(q, &order)));
+                            let running = RUNNING.iter().any(|r| r.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(q, s, _)| q == Arc::as_ptr(&order) as usize && s == seq));
+                            !queued && !running
+                        }).map(|seq| format!("request {seq} lost: not finished, not queued for a worker, not running"))
+                    }
+                }
+            };
+            if let Some(m) = lost {
+                panic!("{what}: {m}");
+            }
+        }
+    }
+
+    /// The first-use checks name what they find: a decoded length off its dest_size, a status
+    /// set with a request before it open, a stub slot called.
+    #[test]
+    fn the_first_use_checks_name_their_mismatch() {
+        assert_eq!(crate::decoded_len("zlib", 4000, 4096).as_deref(), Some("zlib: 4000 bytes for a dest_size of 4096"));
+        assert_eq!(crate::decoded_len("zlib", 4096, 4096), None);
+        let mut open = BTreeMap::new();
+        let r = memory_request(&[], &mut []);
+        open.insert(3, (r, std::time::Instant::now(), None));
+        assert_eq!(status_early(4, &open).as_deref(), Some("the status after request 3 set while request 3 is open"));
+        assert_eq!(status_early(3, &open), None);
+        // A stub slot (GetHResult has no call in the exe): the site's mismatch line.
+        let (_, status, ..) = unsafe { game_queue() };
+        let hr: extern "system" fn(*mut c_void, u32) -> Hr = unsafe { std::mem::transmute(slot(status, 0x20)) };
+        hr(status, 0);
+        assert!(host::contract::mismatches().iter().any(|l| l.starts_with("contract: stream: a DirectStorage or XG slot with no answer of ours is called: DirectStorage status array +0x20")), "{:?}", host::contract::mismatches());
+    }
+
+    /// The workers now: queued requests and tasks, tasks running, and each worker's job.
+    fn workers_now() -> String {
+        let w = workers();
+        let (r, t) = {
+            let q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            (q.iter().filter(|j| matches!(j, Job::Request { .. })).count(), q.iter().filter(|j| matches!(j, Job::Task(_))).count())
+        };
+        let on: Vec<String> = RUNNING[..w.n]
+            .iter()
+            .enumerate()
+            .map(|(k, s)| match *s.lock().unwrap_or_else(|e| e.into_inner()) {
+                None => format!("{k} idle"),
+                Some((0, _, since)) => format!("{k} task {} ms", since.elapsed().as_millis()),
+                Some((q, seq, since)) => format!("{k} request {seq} of {q:#x} {} ms", since.elapsed().as_millis()),
+            })
+            .collect();
+        format!("queued {r} requests, {t} tasks; tasks running {}; {}", TASKS_RUNNING.load(Ordering::Relaxed), on.join(", "))
+    }
+
+    /// A batch the game waits on completes beside as many normal-priority threads spinning as
+    /// the processor has, with twice as many slow stream tasks queued ahead of it and the wire
+    /// lock held throughout: within a
+    /// bound set by its work (1 s), not by Windows' starvation boost (about 4 s for threads
+    /// below normal).
+    #[test]
+    fn a_batch_completes_beside_spinning_threads_and_queued_tasks() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let spinners: Vec<_> = (0..n)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..2 * workers().n {
+            on_worker(Box::new(|| std::thread::sleep(std::time::Duration::from_millis(500))));
+        }
+        let src: Vec<Vec<u8>> = (0..32).map(|i| vec![i as u8; 65536]).collect();
+        let mut dst: Vec<Vec<u8>> = src.iter().map(|s| vec![0u8; s.len()]).collect();
+        let (mut at_submit, mut at_1s) = (String::new(), String::new());
+        let took = unsafe {
+            let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                enqueue(queue, &memory_request(s, d));
+            }
+            enqueue_status(queue, status, 0);
+            // A holder of the wire lock (a map, an unmap, a card test) does not hold a
+            // completion: arrivals outside the pool's windows never take it.
+            let wire = crate::wire::hold_wire();
+            let t = std::time::Instant::now();
+            submit(queue);
+            at_submit = workers_now();
+            while is_complete(status, 0) == 0 {
+                if at_1s.is_empty() && t.elapsed() >= std::time::Duration::from_secs(1) {
+                    at_1s = workers_now();
+                }
+                std::thread::yield_now();
+            }
+            drop(wire);
+            t.elapsed()
+        };
+        stop.store(true, Ordering::Relaxed);
+        for t in spinners {
+            t.join().unwrap();
+        }
+        assert!(src == dst);
+        eprintln!("32 requests of 64 KiB beside {n} spinning threads and {} queued tasks: {:.1} ms", 2 * workers().n, took.as_secs_f64() * 1e3);
+        assert!(took < std::time::Duration::from_secs(1), "the batch took {took:?}; workers at submit: {at_submit}; at 1 s: {at_1s}");
+    }
+
+    /// `wait_complete` names both kinds of loss: a request dropped before any worker got it, and
+    /// a status whose requests all finished but that never set its entry.
+    #[test]
+    fn a_lost_request_and_a_lost_completion_are_named() {
+        unsafe {
+            let fail = |f: &dyn Fn()| -> String {
+                let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+                e.downcast_ref::<String>().cloned().unwrap_or_default()
+            };
+            let src = vec![3u8; 64];
+            let mut dst = vec![0u8; 64];
+            let (queue, status, enqueue, enqueue_status, _, is_complete, _) = game_queue();
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            // Dropped instead of submitted.
+            std::mem::take(&mut *obj::<Queue>(queue).inner.pending.lock().unwrap());
+            let m = fail(&|| wait_complete(queue, status, is_complete, "dropped"));
+            assert!(m.contains("request 0 lost"), "{m}");
+
+            let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            // A status that will not set its entry when its request finishes.
+            obj::<Arc<StatusArray>>(status).inner.generation[0].fetch_add(1, Ordering::AcqRel);
+            submit(queue);
+            let m = fail(&|| wait_complete(queue, status, is_complete, "unset"));
+            assert!(m.contains("lost completion"), "{m}");
+        }
+    }
+
+    fn memory_request(src: &[u8], dst: &mut [u8]) -> Request {
+        Request {
+            options: OPT_MEMORY,
+            dest: dst.as_mut_ptr() as u64,
+            dest_page_offset: 0,
+            dest_size: dst.len() as u32,
+            _pad0: 0,
+            source: src.as_ptr() as u64,
+            offset: 0,
+            source_size: src.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: 0,
+        }
+    }
+
+    /// load-waits.md row 9, as the game runs it on two queues at once: for each id
+    /// EnqueueRequest, then EnqueueStatus(array, entry 0), Submit, and IsComplete(0) polled.
+    /// When it says complete every byte of the batch is in place (never early), and every batch
+    /// completes (never lost: `wait_complete`).
+    #[test]
+    fn the_games_batches_on_entry_0_complete_in_order_never_early() {
+        let run = || unsafe {
+            let (queue, status, enqueue, enqueue_status, submit, is_complete, _) = game_queue();
+            for batch in 0..150u32 {
+                let k = 1 + batch as usize % 7;
+                let src: Vec<Vec<u8>> = (0..k).map(|i| (0..4096 + i * 512).map(|b| (b as u32 ^ batch.wrapping_mul(31) ^ i as u32) as u8).collect()).collect();
+                let mut dst: Vec<Vec<u8>> = src.iter().map(|s| vec![0u8; s.len()]).collect();
+                for (s, d) in src.iter().zip(dst.iter_mut()) {
+                    enqueue(queue, &memory_request(s, d));
+                }
+                enqueue_status(queue, status, 0);
+                assert_eq!(is_complete(status, 0), 0, "batch {batch}: complete before its Submit");
+                submit(queue);
+                wait_complete(queue, status, is_complete, &format!("batch {batch}"));
+                for (i, (s, d)) in src.iter().zip(&dst).enumerate() {
+                    assert!(s == d, "batch {batch}: request {i}'s bytes not in place when its status said complete");
+                }
+            }
+        };
+        let a = std::thread::spawn(run);
+        let b = std::thread::spawn(run);
+        a.join().unwrap();
+        b.join().unwrap();
+    }
+
+    /// An older status still pending on an entry the game has enqueued again does not mark it
+    /// done: only the newer one does, once its own requests are done.
+    #[test]
+    fn an_older_status_never_completes_a_newer_one_on_the_same_entry() {
+        let a = Arc::new(StatusArray { done: vec![AtomicBool::new(true)], hr: vec![AtomicI32::new(S_OK)], generation: vec![AtomicU64::new(0)] });
+        let mut o = Order { next: 2, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new(), open: BTreeMap::new(), signals: VecDeque::new(), cancels: Vec::new() };
+        for at in 1..=2 {
+            let g = a.generation[0].fetch_add(1, Ordering::AcqRel) + 1;
+            a.done[0].store(false, Ordering::Release);
+            o.statuses.push_back((at, a.clone(), 0, g));
+        }
+        o.above.insert(0);
+        settle(&mut o);
+        assert!(!a.done[0].load(Ordering::Acquire), "the first batch's requests are done, the second's are not");
+        o.above.insert(1);
+        settle(&mut o);
+        assert!(a.done[0].load(Ordering::Acquire) && o.statuses.is_empty());
+    }
+
+    /// A queue closed with requests the game never submitted: they run and the status after
+    /// them settles (h5); a zero-length page-list request is answered at once.
+    #[test]
+    fn close_submits_what_is_left_and_a_zero_length_request_is_answered() {
+        unsafe {
+            let (queue, status, enqueue, enqueue_status, _, is_complete, close) = game_queue();
+            let src = vec![7u8; 1000];
+            let mut dst = vec![0u8; 1000];
+            enqueue(queue, &memory_request(&src, &mut dst));
+            let mut none = [0u8; 0];
+            let mut zero = memory_request(&src, &mut none);
+            zero.options |= OPT_PAGES;
+            enqueue(queue, &zero);
+            enqueue_status(queue, status, 0);
+            close(queue);
+            wait_complete(queue, status, is_complete, "a request left at close");
+            assert_eq!(dst, src);
+            assert!(CLOSED_PENDING.get() >= 2);
+        }
+    }
+
+    /// Queue +0x28: a fence signalled once the requests enqueued before it are done (not
+    /// before), held by a reference until then and released after; +0x38: a cancelled
+    /// request is not run and its status reports E_ABORT.
+    #[test]
+    fn a_signal_follows_its_requests_and_a_cancel_aborts() {
+        use std::sync::atomic::AtomicU64;
+        static SIGNALLED: AtomicU64 = AtomicU64::new(0);
+        static REFS: AtomicU32 = AtomicU32::new(1);
+        extern "system" fn add(_: *mut c_void) -> u32 {
+            REFS.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        extern "system" fn rel(_: *mut c_void) -> u32 {
+            REFS.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+        extern "system" fn sig(_: *mut c_void, v: u64) -> Hr {
+            SIGNALLED.store(v, Ordering::Release);
+            S_OK
+        }
+        let mut vt = [std::ptr::null::<c_void>(); 16];
+        vt[1] = add as *const c_void;
+        vt[2] = rel as *const c_void;
+        vt[10] = sig as *const c_void;
+        let fence_obj = Box::leak(Box::new(vt.as_ptr()));
+        let fence = fence_obj as *mut *const *const c_void as *mut c_void;
+        unsafe {
+            let (queue, status, enqueue, enqueue_status, submit_fn, is_complete, _) = game_queue();
+            let signal: extern "system" fn(*mut c_void, *mut c_void, u64) = std::mem::transmute(slot(queue, 0x28));
+            let cancel: extern "system" fn(*mut c_void, u64, u64) = std::mem::transmute(slot(queue, 0x38));
+            let get_hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
+            let src = vec![9u8; 4096];
+            let mut dst = vec![0u8; 4096];
+            enqueue(queue, &memory_request(&src, &mut dst));
+            signal(queue, fence, 77);
+            assert_eq!(REFS.load(Ordering::Acquire), 2, "held while waiting");
+            assert_eq!(SIGNALLED.load(Ordering::Acquire), 0, "not before its request is done");
+            submit_fn(queue);
+            let t = std::time::Instant::now();
+            while SIGNALLED.load(Ordering::Acquire) != 77 {
+                assert!(t.elapsed().as_secs() < 10, "the fence was never signalled");
+                std::thread::yield_now();
+            }
+            assert_eq!(dst, src, "signalled after the bytes landed");
+            assert_eq!(REFS.load(Ordering::Acquire), 1, "released after");
+            // A cancelled request: not run, its status E_ABORT.
+            let mut dst2 = vec![0u8; 4096];
+            let mut r = memory_request(&src, &mut dst2);
+            r.tag = 0x5_0000_0001;
+            enqueue(queue, &r);
+            cancel(queue, 0xffff_0000_0000, 0x5_0000_0000);
+            enqueue_status(queue, status, 0);
+            submit_fn(queue);
+            let t = std::time::Instant::now();
+            while is_complete(status, 0) == 0 {
+                assert!(t.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            assert_eq!(get_hr(status, 0), E_ABORT);
+            assert!(dst2.iter().all(|&b| b == 0), "a cancelled request is not run");
+        }
+    }
+
+    /// File +0x18..+0x28: Close counts and keeps the handle; GetFileInformation gives the
+    /// file's size; GetHandle the handle.
+    #[test]
+    fn the_file_slots_answer() {
+        unsafe {
+            let mut factory = std::ptr::null_mut();
+            assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
+            let open: extern "system" fn(*mut c_void, *const u16, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x20));
+            let path = std::env::current_exe().unwrap();
+            let wide = path.as_os_str().encode_wide_z();
+            let mut file = std::ptr::null_mut();
+            assert_eq!(open(factory, wide.as_ptr(), std::ptr::null(), &mut file), S_OK);
+            let info: extern "system" fn(*mut c_void, *mut FileInformation) -> Hr = std::mem::transmute(slot(file, 0x20));
+            let handle: extern "system" fn(*mut c_void) -> *mut c_void = std::mem::transmute(slot(file, 0x28));
+            let close: extern "system" fn(*mut c_void) = std::mem::transmute(slot(file, 0x18));
+            let mut i = FileInformation::default();
+            assert_eq!(info(file, &mut i), S_OK);
+            let size = (u64::from(i.size_high) << 32) | u64::from(i.size_low);
+            assert_eq!(size, std::fs::metadata(&path).unwrap().len());
+            assert!(!handle(file).is_null());
+            let before = FILE_CLOSES.get();
+            close(file);
+            assert_eq!(FILE_CLOSES.get(), before + 1);
+            assert_eq!(info(file, &mut i), S_OK, "the handle stays until the last release");
+            release::<DsFile>(file);
+        }
+    }
+
+    trait WideZ {
+        fn encode_wide_z(&self) -> Vec<u16>;
+    }
+    impl WideZ for std::ffi::OsStr {
+        fn encode_wide_z(&self) -> Vec<u16> {
+            use std::os::windows::ffi::OsStrExt;
+            self.encode_wide().chain([0]).collect()
+        }
+    }
+}

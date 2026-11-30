@@ -1,0 +1,1201 @@
+//! The pool live: `mem`'s map events and `gfx`'s uses of GPU-window addresses drive one
+//! `Pool`, DirectStorage completions mark arrivals, and `D3dCard` makes the card copies.
+//! Registered once, from `exports()`.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, Once};
+
+use crate::card::D3dCard;
+use crate::card::Job;
+use crate::pool::{Card, Pool, View, TILE};
+
+struct Live {
+    pool: Pool,
+    cpu: u64,
+    gpu: u64,
+    window: u64,
+    card: Option<D3dCard>,
+    /// Range ids by (address, length, a texture's): a range is one bound span or one texture
+    /// level's (or tail's) bytes.
+    ids: HashMap<(u64, u64, bool), u64>,
+    /// Textures described before the device, described when it comes.
+    early: Vec<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1)>,
+    /// The last id given (ids are never given twice: the table shrinks).
+    next_id: u64,
+}
+
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// The wire lock, taken with the taker's site recorded. A waiter spins a moment, then blocks
+/// (gate4v: waiters spun with yields for up to 2 s, a core each, 18 to 24 cores busy in the
+/// loading screen). A watcher logs a hold past 2 s with its site and thread, once per hold (the
+/// card hang where threads wait on this lock, lane C, gate2c). Time waited and held is counted
+/// a second (the meter's line) and held by site at the run's end (`write_holds`).
+macro_rules! wire_lock {
+    () => {
+        WireGuard::take(concat!(file!(), ":", line!()))
+    };
+}
+
+/// The holder: site, thread, since when, and the hold's number.
+static HOLDER: Mutex<(&'static str, u32, Option<std::time::Instant>, u64)> = Mutex::new(("", 0, None, 0));
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Threads of normal priority waiting for the wire lock: background ones wait their turn.
+static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The step-aside on (a test measures without it).
+// Off: in gate5u the workers' yield loops took 12-24 processor-seconds a second whenever a
+// normal thread waited, and the holders ran starved (a hold of the unmap's begin 17.7 ms).
+static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
+/// Held time by site: (takes, nanoseconds held, nanoseconds others waited to take it there).
+static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// The guard, its site, since when, and the holder's own priority when it was raised to normal
+/// for the hold (a stream worker runs below normal: preempted while it holds the lock, it would
+/// keep the game's threads waiting behind threads of lower priority than theirs).
+struct WireGuard(std::sync::MutexGuard<'static, Option<Live>>, &'static str, std::time::Instant, Option<i32>);
+
+static RAISED: host::Counter = host::Counter::new("stream: wire lock holds by a thread below normal priority, raised to normal for the hold");
+
+/// Raises this thread to normal priority if it is below: its old priority.
+fn raise() -> Option<i32> {
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    let old = unsafe { GetThreadPriority(GetCurrentThread()) };
+    (old < THREAD_PRIORITY_NORMAL.0 && unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }.is_ok()).then(|| {
+        RAISED.hit();
+        old
+    })
+}
+
+impl WireGuard {
+    fn take(site: &'static str) -> WireGuard {
+        static WATCH: Once = Once::new();
+        WATCH.call_once(|| {
+            std::thread::spawn(watch);
+        });
+        let start = std::time::Instant::now();
+        // Taken at once if free, else blocked on (no spinning: the holds are short, and a
+        // spinner takes a core from the holder).
+        // A thread below normal priority (a stream worker) lets a waiting normal one (the
+        // game's, the converter's) take the lock first (ea1: the converter waited about 15 ms a
+        // take behind the workers).
+        let background = unsafe { windows::Win32::System::Threading::GetThreadPriority(windows::Win32::System::Threading::GetCurrentThread()) } < windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0;
+        let background = background && PRIORITY_ON.load(std::sync::atomic::Ordering::Relaxed);
+        if background {
+            while FOREGROUND_WAITING.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                std::thread::yield_now();
+            }
+        }
+        let g = match LIVE.try_lock() {
+            Ok(x) => x,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !background {
+                    FOREGROUND_WAITING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                if !background {
+                    FOREGROUND_WAITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                g
+            }
+        };
+        let now = std::time::Instant::now();
+        let waited = (now - start).as_nanos() as u64;
+        host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
+        {
+            let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+            let n = h.3 + 1;
+            *h = (site, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Some(now), n);
+        }
+        if waited > 0 {
+            let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+            match hs.iter_mut().find(|x| x.0 == site) {
+                Some(x) => x.3 += waited,
+                None => hs.push((site, 0, 0, waited)),
+            }
+        }
+        WireGuard(g, site, now, raise())
+    }
+}
+
+impl Drop for WireGuard {
+    fn drop(&mut self) {
+        let held = self.2.elapsed().as_nanos() as u64;
+        HOLDER.lock().unwrap_or_else(|e| e.into_inner()).2 = None;
+        if let Some(old) = self.3 {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+            // The lock is let go just after this (the guard's field drops after this body).
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(old)) };
+        }
+        host::meter::count("stream: wire lock held, microseconds", held / 1000, false);
+        let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        match hs.iter_mut().find(|x| x.0 == self.1) {
+            Some(x) => {
+                x.1 += 1;
+                x.2 += held;
+            }
+            None => hs.push((self.1, 1, held, 0)),
+        }
+    }
+}
+
+/// The watcher: a hold past 2 s with others waiting is logged once, with its site and thread.
+fn watch() {
+    let mut told = 0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (site, t, since, n) = *HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = WAITING.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(since) = since.filter(|s| s.elapsed() > std::time::Duration::from_secs(2) && n != told && waiting > 0) {
+            told = n;
+            LONG_WAITS.hit();
+            host::log!("stream: the wire lock held {:.1} s from {site} by thread {t}, {waiting} waiting", since.elapsed().as_secs_f64());
+        }
+    }
+}
+
+/// The wire lock's holds by site at the run's end, most time held first.
+fn write_holds() {
+    let Ok(mut hs) = HOLDS.try_lock().map(|h| h.clone()) else { return };
+    hs.sort_by_key(|x| std::cmp::Reverse(x.2));
+    for (site, n, held, waited) in hs.iter().take(12) {
+        host::log!("stream: wire lock at {site}: {n} takes, held {:.0} ms, others waited {:.0} ms to take it there", *held as f64 / 1e6, *waited as f64 / 1e6);
+    }
+}
+
+impl std::ops::Deref for WireGuard {
+    type Target = Option<Live>;
+    fn deref(&self) -> &Option<Live> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WireGuard {
+    fn deref_mut(&mut self) -> &mut Option<Live> {
+        &mut self.0
+    }
+}
+static START: Once = Once::new();
+
+static NO_CARD: host::Counter = host::Counter::new("stream: card sends before the device (dropped)");
+static PAGES_SENT: host::Counter = host::Counter::new("stream: graphics pages fully arrived and sent to the card (the card reads only its copies from then on)");
+static ARRIVED_OUTSIDE: host::Counter = host::Counter::new("stream: bytes arrived outside the pool's windows");
+
+/// Tells mem the pool's figures for the loader's budget word: system pages held, and bytes
+/// stream has copied to the card.
+/// Ranges of dropped textures leave the pool and the id table.
+fn forget(l: &mut Live) {
+    let Some(c) = l.card.as_mut() else { return };
+    let gone: std::collections::HashSet<u64> = c.take_forgotten().into_iter().collect();
+    if gone.is_empty() {
+        return;
+    }
+    for &id in &gone {
+        l.pool.forget(id);
+    }
+    l.ids.retain(|_, id| !gone.contains(id) || c.has_range(*id));
+}
+
+fn report(l: &mut Live) {
+    forget(l);
+    if let Some(c) = l.card.as_mut() {
+        for (range, gpu, len, ticket) in c.take_queued() {
+            crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
+        }
+        for (tile, gen, page, lo, hi) in c.take_page_queue() {
+            crate::dstorage::on_worker(Box::new(move || convert_page(tile, gen, page, lo, hi)));
+        }
+    }
+    mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
+    // From here the card reads only its copies: a processor write to these pages is residue
+    // (mem's census, VICTORY_MEM_RESIDUE=1).
+    for page in l.pool.take_sent_pages() {
+        PAGES_SENT.hit();
+        mem::graphics_page_sent(page);
+    }
+}
+
+/// A card that is not there yet: nothing is described before the device, so this only counts.
+struct NoCard;
+
+impl Card for NoCard {
+    fn send(&mut self, _: u64, _: u64, _: &[u8]) {
+        NO_CARD.hit();
+    }
+    fn free(&mut self, _: u64) {}
+}
+
+static GIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// mem's ask, once a second while the card is over Windows' budget: the flusher releases every
+/// wholly free card heap (it takes the wire lock; mem's thread does not wait for it). The bytes
+/// returned are those freed since the last ask (one ask late). Cold levels are not evicted.
+fn give(want: u64) -> u64 {
+    if want > 0 {
+        *crate::card::OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        GIVE.store(true, std::sync::atomic::Ordering::Release);
+    }
+    GIVEN.swap(0, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
+fn flusher() {
+    let mut last_watch = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let r = std::panic::catch_unwind(|| {
+            if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                make_heaps_ahead();
+            }
+            if GIVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                let freed = live(&mut wire_lock!()).and_then(|l| l.card.as_mut()).map_or(0, |c| c.give_spares());
+                GIVEN.fetch_add(freed, std::sync::atomic::Ordering::AcqRel);
+            }
+            if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                flush_step();
+            }
+        });
+        if r.is_err() {
+            FLUSHER_PANICKED.hit();
+            host::log!("stream: the flusher's step panicked (it goes on)");
+        }
+        if last_watch.elapsed() >= std::time::Duration::from_millis(100) {
+            last_watch = std::time::Instant::now();
+            let _ = std::panic::catch_unwind(watch_holds);
+        }
+    }
+}
+
+static FLUSHER_PANICKED: host::Counter = host::Counter::new("stream: flusher steps that panicked (the flusher goes on)");
+static LONG_BATCHES: host::Counter = host::Counter::new("stream: copy batches seen open over 50 ms (the game's queues wait for their value)");
+static LONG_TICKETS: host::Counter = host::Counter::new("stream: gate tickets seen unpassed over 500 ms (the game's queues wait for them)");
+
+/// What the flusher does with an open batch: submitted.
+fn flush_step() {
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        if let Err(e) = c.flush() {
+            host::log!("stream: a copy batch refused: {e}");
+        }
+    }
+}
+
+/// Every 100 ms: a batch open over 50 ms or a ticket unpassed over 500 ms is counted and its
+/// first lines logged with what holds it (the game's queues wait for both).
+fn watch_holds() {
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let line = |m: String| {
+        if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+            host::log!("{m}");
+        }
+    };
+    if let Ok(mut g) = LIVE.try_lock() {
+        if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
+            if let Some((v, age, n, done)) = c.open_batch().filter(|b| b.1 > std::time::Duration::from_millis(50)) {
+                LONG_BATCHES.hit();
+                line(format!("stream: copy batch {v} open {} ms with {n} copies (the queue has passed {done}; flusher flag {})", age.as_millis(), crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)));
+            }
+        }
+    }
+    let (head, last, queued) = {
+        let q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+        (q.0.front().map(|x| (x.1, x.2.elapsed())), q.1, q.0.len())
+    };
+    let now = CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).iter().min_by_key(|x| x.2).map(|&(k, t, at)| (k, t, at.elapsed()));
+    let passed = PASSED_TO.load(std::sync::atomic::Ordering::Acquire);
+    let long = now.is_some_and(|n| n.2 > std::time::Duration::from_millis(500)) || head.is_some_and(|h| h.1 > std::time::Duration::from_millis(500));
+    if long && passed < last {
+        LONG_TICKETS.hit();
+        let gate = GATE.get().map(|g| unsafe { g.0.GetCompletedValue() });
+        line(format!("stream: gate tickets handed to {last}, passed to {passed} (fence {gate:?}); the converter on {now:?}; {queued} queued, the oldest {head:?}"));
+    }
+}
+
+/// e3: the heaps the card runs low on, made without the lock (a 64 MiB CreateHeap takes
+/// milliseconds) and then added under it: a mapping call of the game's never makes one.
+fn make_heaps_ahead() {
+    let want = live(&mut wire_lock!()).and_then(|l| l.card.as_ref()).map(|c| c.heaps_wanted());
+    let Some((dev, tiles, pages)) = want else { return };
+    let made: Vec<_> = [(tiles, false, crate::card::TEXTURE_TILES), (pages, true, crate::card::WINDOW_HEAP)]
+        .into_iter()
+        .filter_map(|(n, p, f)| n.and_then(|n| crate::card::make_heap(&dev, n, f).ok().map(|h| (h, n, p))))
+        .collect();
+    if made.is_empty() {
+        return;
+    }
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        for (h, n, p) in made {
+            c.add_heap(h, n, p);
+        }
+    }
+}
+
+pub fn start() {
+    START.call_once(|| {
+        std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
+        mem::residency::on_over_budget("stream: wholly free card heaps", give);
+        mem::on_pool(on_pool);
+        gfx::on_console_size(console_size);
+        gfx::on_processor_textures(texture_mapped, mapped_frame);
+        gfx::on_texture_read_back(crate::readback::texture_read);
+        gfx::on_texture_write_back(crate::readback::texture_unmapped);
+        // gfx's stall and removal reports name the copy queue's state; its bound-views log names
+        // what stream filled behind each view (lane C).
+        gfx::add_report(crate::card::copy_queue_report);
+        gfx::set_fill_reporter(crate::card::fill_report);
+        // The texture ledger with the run's other files: at exit, a stop, a crash, a stall.
+        host::on_write(crate::ledger::write);
+        host::on_write(write_holds);
+        // Every DirectStorage request not finished, by queue (the game's load watchdog, X-695).
+        host::on_write(crate::dstorage::write_pending);
+        // At the game's load watchdog trap: its stalled entries walked to their records (X-697).
+        host::on_trap(crate::watchdog::at_trap);
+    });
+}
+
+/// The pool exists from the first event on, when both windows and the pages do.
+fn live(g: &mut Option<Live>) -> Option<&mut Live> {
+    if g.is_none() {
+        let w = mem::pool_windows()?;
+        host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
+        gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
+        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new(), early: Vec::new(), next_id: 0 });
+    }
+    let l = g.as_mut()?;
+    if let Some(c) = l.card.as_mut() {
+        c.settle();
+    }
+    if l.card.is_none() {
+        if let Some(dev) = gfx::device() {
+            match D3dCard::new(dev, gfx::wait_before_next_submits) {
+                Ok(mut c) => {
+                    if crate::card::window_on() {
+                        if let Err(e) = c.make_window(l.gpu, l.window) {
+                            host::log!("stream: the window buffer refused: {e}");
+                            // Goes on with a card copy per range, as VICTORY_WINDOW_BUFFER=0.
+                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)", ());
+                        }
+                    }
+                    l.pool.refill(&at, &mut c);
+                    l.card = Some(c);
+                    for (va, d) in std::mem::take(&mut l.early) {
+                        describe_texture(l, va, d);
+                    }
+                }
+                Err(e) => host::log!("stream: the card's copy queue refused: {e}"),
+            }
+        }
+    }
+    Some(l)
+}
+
+fn on_pool(e: &mem::PoolEvent) {
+    let mut g = wire_lock!();
+    let Some(l) = live(&mut g) else { return };
+    let view = |v: mem::PoolView| match v {
+        mem::PoolView::Cpu => View::Cpu,
+        mem::PoolView::Gpu => View::Gpu,
+    };
+    match (e, l.card.as_mut()) {
+        (mem::PoolEvent::Mapped { view: v, tile, pages }, Some(c)) => l.pool.map(*tile, pages, view(*v), c),
+        (mem::PoolEvent::Mapped { view: v, tile, pages }, None) => l.pool.map(*tile, pages, view(*v), &mut NoCard),
+        (mem::PoolEvent::Unmapped { view: v, tile, n }, Some(c)) => l.pool.unmap(*tile, *n, view(*v), c),
+        (mem::PoolEvent::Unmapped { view: v, tile, n }, None) => l.pool.unmap(*tile, *n, view(*v), &mut NoCard),
+    }
+    report(l);
+}
+
+/// The bytes of a GPU-window range are readable at their own address (mem maps the section
+/// view there).
+fn at(gpu: u64) -> *const u8 {
+    gpu as *const u8
+}
+
+fn on_gpu_use(u: gfx::GpuUse) {
+    match u {
+        gfx::GpuUse::Buffer { va, len } => {
+            let mut g = wire_lock!();
+            let Some(l) = live(&mut g) else { return };
+            let next = &mut l.next_id;
+            let id = *l.ids.entry((va, len, false)).or_insert_with(|| {
+                *next += 1;
+                *next
+            });
+            match l.card.as_mut() {
+                Some(c) => l.pool.describe(id, va, len, &at, c),
+                None => l.pool.describe(id, va, len, &at, &mut NoCard),
+            }
+            report(l);
+        }
+        gfx::GpuUse::Texture { va, desc } => {
+            let mut g = wire_lock!();
+            let Some(l) = live(&mut g) else { return };
+            describe_texture(l, va, desc);
+        }
+    }
+}
+
+static AT_ZERO: host::Counter = host::Counter::new("stream: texture views at address 0 (no texture: unbound on the console too; null views)");
+static EARLY: host::Counter = host::Counter::new("stream: textures described before the device (described when it comes)");
+
+/// A texture the game describes at `va`: its card texture made and its ranges given to the
+/// pool (or, outside the window, made from the game's bytes). Before the device it is kept and
+/// described when the card comes (audit B3).
+fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) {
+    let Some(c) = l.card.as_mut() else {
+        EARLY.hit();
+        l.early.push((va, desc));
+        return;
+    };
+    // A view at address 0: no texture (the game makes some before their array is placed); the
+    // console's T# reads nothing there either. Counted, in the ledger; gfx's view is null.
+    if va == 0 {
+        AT_ZERO.hit();
+        crate::ledger::made(0, crate::ledger::Route::Unbound, crate::card::desc_tuple(&desc), 0, crate::ledger::Proof::None);
+        return;
+    }
+    // Outside the window: a texture the game writes itself (gfx asks for any texture
+    // view whose address has no texture home).
+    if !(l.gpu..l.gpu + l.window).contains(&va) {
+        c.texture_written(va, &desc);
+        report(l);
+        return;
+    }
+    let (ids, next) = (&mut l.ids, &mut l.next_id);
+    let ranges = c.texture(va, &desc, &mut |gpu, len| {
+        *ids.entry((gpu, len, true)).or_insert_with(|| {
+            *next += 1;
+            *next
+        })
+    });
+    // A replaced texture's ranges go before the new ones are described (an id the new
+    // texture took again is described afresh).
+    forget(l);
+    let Some(c) = l.card.as_mut() else { return };
+    for (gpu, len, id) in ranges {
+        l.pool.describe(id, gpu, len, &at, c);
+    }
+    report(l);
+}
+
+static SIZES: host::Counter = host::Counter::new("stream: texture sizes answered in the console layout (the game places textures by them)");
+
+/// The bytes and alignment of a texture in the console layout, for gfx's answer to the
+/// game's size questions (GetResourceAllocationInfo): the console's driver answers with this
+/// size, and the game places textures by it. None for a texture gfx makes itself (render
+/// target, depth, unordered access), a buffer, or a layout not read here (gfx then answers the
+/// PC's size). Layout 0 reads as 4KB_S, as at a texture's description (counted there).
+pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> Option<(u64, u64)> {
+    if d.Flags.0 & 7 != 0 || d.Dimension.0 < 2 {
+        return None;
+    }
+    let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+    let s = crate::layout::console_size(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, layout, d.SampleDesc.Count)?;
+    SIZES.hit();
+    Some(s)
+}
+
+/// A queued send, on a stream worker: its objects made under the pool's lock, its bytes
+/// converted without it, read through mem's own view of the pool's pages (which stays mapped
+/// whatever the game unmaps meanwhile; a range unmapped or sent again is dropped at the finish),
+/// then put on the copy queue under the lock.
+fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
+    let (mut job, pages): (Job, Vec<u32>) = {
+        let mut g = wire_lock!();
+        let Some(l) = live(&mut g) else { return };
+        if !l.pool.complete(gpu, len) {
+            return;
+        }
+        let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { return };
+        let Some(j) = c.begin(range, gpu, len, ticket) else { return };
+        (j, pages)
+    };
+    let Some(src) = source(&pages, gpu, len) else {
+        host::stub!("stream: a pool page with no view of mem's (send dropped)");
+        return;
+    };
+    job.fill(&src);
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish(job);
+    }
+}
+
+/// A queued window copy, on a stream worker: staging made under the lock, the page's bytes
+/// copied in through mem's own view of the page without it, the copy recorded under it.
+fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
+    let job = {
+        let mut g = wire_lock!();
+        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_page(tile, gen, lo, hi))
+    };
+    let Some(mut job) = job else { return };
+    let Some(at) = mem::pool_page_number(page).and_then(mem::page_bytes) else {
+        host::stub!("stream: a pool page with no view of mem's (window copy dropped)");
+        return;
+    };
+    // SAFETY: mem's view of the whole 64 KiB page; `hi` is at most the page's end.
+    job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish_page(job);
+    }
+}
+
+/// The `len` bytes of a range at GPU address `gpu` over pool pages `pages`, through mem's own
+/// view of the section. The pages are in a row in the section most of the time (the game's
+/// allocator hands out runs): read in place; else gathered.
+fn source(pages: &[u32], gpu: u64, len: u64) -> Option<std::borrow::Cow<'static, [u8]>> {
+    let at = pages.iter().map(|&p| mem::pool_page_number(p).and_then(mem::page_bytes)).collect::<Option<Vec<_>>>()?;
+    let (off, len) = ((gpu % TILE) as usize, len as usize);
+    if at.windows(2).all(|w| w[1] as usize == w[0] as usize + TILE as usize) {
+        // SAFETY: mem's view covers the whole section and stays mapped; the pages are in a row.
+        return Some(unsafe { std::slice::from_raw_parts(at[0].add(off), len) }.into());
+    }
+    Some(gather(&at, off, len).into())
+}
+
+fn gather(at: &[*mut u8], off: usize, len: usize) -> Vec<u8> {
+    GATHERED.hit();
+    let mut v = Vec::with_capacity(len);
+    for (k, p) in at.iter().enumerate() {
+        let lo = if k == 0 { off } else { 0 };
+        let n = (TILE as usize - lo).min(len - v.len());
+        // SAFETY: each pointer is a whole page of mem's view.
+        v.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(lo), n) });
+    }
+    v
+}
+
+static GATHERED: host::Counter = host::Counter::new("stream: sends whose pages are not in a row in the section (gathered before converting)");
+
+static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an address with no processor-written card texture (written before its view, or another address than the view's)");
+
+/// The XG computer copied linear rows (`pitch` bytes apart, `plane` a plane of a volume) into
+/// subresource `sub` of the texture at `base` (its +0x40 copy): a card texture of ours there
+/// takes them as they are, with no console layout on the way; converted outside the lock.
+/// False when there is none (the console bytes the copy also wrote are converted at its view).
+///
+/// # Safety
+/// `src` holds every row of that level at those pitches, for the length of the call.
+pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
+    // Textures are keyed by their GPU address: an address in the pool's processor window is the
+    // same bytes at the GPU window's offset (two windows, mem 091c61b).
+    let (base, job) = {
+        let mut g = wire_lock!();
+        let Some(l) = live(&mut g) else { return false };
+        let base = if l.cpu != l.gpu && (l.cpu..l.cpu + l.window).contains(&base) { base - l.cpu + l.gpu } else { base };
+        let job = l.card.as_mut().and_then(|c| c.begin_rows(base, sub));
+        // No texture of ours, but one gfx made itself at the address: the rows go onto it.
+        // ponytail: converted under the lock (the textures seen are small); a worker if one is not.
+        if job.is_none() {
+            let gfx = mem::home(base).filter(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER);
+            if let (Some(c), Some(h)) = (l.card.as_mut(), gfx) {
+                // SAFETY: the caller vouches for `src`.
+                if unsafe { c.rows_into_gfx(base, &h.resource, sub, src, pitch, plane) } {
+                    return true;
+                }
+            }
+        }
+        (base, job)
+    };
+    let Some(mut job) = job else {
+        XG_UNMATCHED.hit();
+        crate::card::note_fill(base, crate::card::XG_NO_TEXTURE, 0);
+        // The first misses with mem's book of the address (lane B): a home of gfx's, the pool, or
+        // nothing yet.
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            host::log!("xg: a copy into {base:#x} subresource {sub} found no texture of stream's: {}", mem::describe(base as usize));
+        }
+        return false;
+    };
+    // SAFETY: the caller vouches for `src`.
+    unsafe { job.fill_rows(src, pitch, plane) };
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.finish_rows(job);
+    }
+    true
+}
+
+/// The processor maps the texture at game address `va` (X-478): its console bytes are where the
+/// game writes them (the pool's processor window for an address in the GPU window, the game's
+/// own move; else the address itself), converted once a frame from now on.
+fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
+    if let Err(Conv::Mapped(va, res, d)) = hand(Conv::Mapped(va, res.clone(), *d), true) {
+        texture_mapped_now(va, &res, &d);
+    }
+}
+
+fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
+    let mut g = wire_lock!();
+    let Some(l) = live(&mut g) else {
+        host::stub!("stream: a texture mapped before the pool exists (not converted)");
+        return;
+    };
+    let cpu = if (l.gpu..l.gpu + l.window).contains(&va) { va - l.gpu + l.cpu } else { va };
+    let job = match l.card.as_mut() {
+        Some(c) => c.texture_mapped(va, cpu, res, d),
+        None => {
+            host::stub!("stream: a texture mapped with no card (not converted)");
+            None
+        }
+    };
+    drop(g);
+    fill_and_finish(job.into_iter().collect());
+}
+
+/// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
+/// texture's unmap (its address: converted).
+fn mapped_frame(only: Option<u64>) {
+    // An unmap's conversion is gated (the game's next lists read it); once a frame only drops
+    // released textures and counts.
+    if let Err(Conv::Frame(only)) = hand(Conv::Frame(only), only.is_some()) {
+        mapped_frame_now(only);
+    }
+}
+
+fn mapped_frame_now(only: Option<u64>) {
+    let jobs = {
+        let mut g = wire_lock!();
+        let t = std::time::Instant::now();
+        let l = live(&mut g);
+        host::meter::count("stream: microseconds entering the pool at an unmap (settle; under the wire lock)", t.elapsed().as_micros() as u64, false);
+        let t = std::time::Instant::now();
+        let jobs = match l.and_then(|l| l.card.as_mut()) {
+            Some(c) => c.mapped_frame(only, &crate::bink::is_plane),
+            None => return,
+        };
+        if only.is_some() {
+            host::meter::count("stream: microseconds beginning unmap conversions (under the wire lock)", t.elapsed().as_micros() as u64, false);
+        }
+        jobs
+    };
+    fill_and_finish(jobs);
+}
+
+/// Whole-texture conversions begun under the lock: filled from the game's bytes without it (on
+/// the calling thread: the console's card sees a processor write at once, so the game's next
+/// submit must find it converted), then copied in under it.
+fn fill_and_finish(jobs: Vec<(Job, u64, usize)>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let filled: Vec<Job> = jobs
+        .into_iter()
+        .map(|(mut j, at, len)| {
+            // SAFETY: checked readable at begin; the game's own bytes.
+            j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            j
+        })
+        .collect();
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        for j in filled {
+            c.finish_whole(j);
+        }
+    }
+}
+
+/// Bink decoded a frame into the planes at processor addresses `planes`: their textures are
+/// converted, the lock held only to make the uploads and record the copies.
+pub fn bink_decoded(planes: &[u64]) {
+    if let Err(Conv::Planes(planes)) = hand(Conv::Planes(planes.to_vec()), true) {
+        bink_decoded_now(&planes);
+    }
+}
+
+fn bink_decoded_now(planes: &[u64]) {
+    let jobs = {
+        let mut g = wire_lock!();
+        match live(&mut g).and_then(|l| l.card.as_mut()) {
+            Some(c) => c.begin_planes(planes),
+            None => return,
+        }
+    };
+    fill_and_finish(jobs);
+}
+
+/// A DirectStorage completion wrote `len` bytes at `va`.
+/// The wire lock held by a test until the box is dropped.
+#[cfg(test)]
+pub(crate) fn hold_wire() -> Box<dyn std::any::Any> {
+    Box::new(wire_lock!())
+}
+
+pub fn arrived_at(va: u64, len: u64) {
+    // Outside both windows (every byte of gate5v's load) the pool has nothing to do: no wire
+    // lock, so a request's completion never waits for the lock's holder.
+    let Some(w) = mem::pool_windows() else { return };
+    let inside = |base: usize| va >= base as u64 && va < (base + w.window) as u64;
+    if !inside(w.cpu) && !inside(w.gpu) {
+        ARRIVED_OUTSIDE.add(len);
+        return;
+    }
+    let mut g = wire_lock!();
+    let Some(l) = live(&mut g) else { return };
+    let base = if va >= l.cpu && va < l.cpu + l.window {
+        l.cpu
+    } else if va >= l.gpu && va < l.gpu + l.window {
+        l.gpu
+    } else {
+        ARRIVED_OUTSIDE.add(len);
+        return;
+    };
+    match l.card.as_mut() {
+        Some(c) => l.pool.arrived_span(va - base, len, &at, c),
+        None => l.pool.arrived_span(va - base, len, &at, &mut NoCard),
+    }
+    report(l);
+}
+
+/// A DirectStorage completion wrote `len` bytes into pages, by the game's page numbers, from
+/// byte `off` of the first.
+pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
+    let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
+    let mut g = wire_lock!();
+    let Some(l) = live(&mut g) else { return };
+    match l.card.as_mut() {
+        Some(c) => l.pool.arrived(&idx, off, len, &at, c),
+        None => l.pool.arrived(&idx, off, len, &at, &mut NoCard),
+    }
+    report(l);
+}
+
+// --- The converter: what the game's threads ask (a map, an unmap, a Bink decode, present's
+// once-a-frame pass) is handed to one thread of stream's, so no game thread takes the wire lock
+// for it. A conversion the game's next lists read takes a ticket: every queue running the game's
+// lists waits for the gate fence to reach it (gfx's waits before submits), and the converter
+// signals the gate on the copy queue after the conversion's copies, in ticket order, whether the
+// conversion copied anything or not. A PC game's texture upload: the call returns at once and
+// the card waits on the upload's fence. `VICTORY_STREAM_CONVERTER=0` converts on the calling
+// thread, as before.
+
+enum Conv {
+    Mapped(u64, windows::Win32::Graphics::Direct3D12::ID3D12Resource, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC),
+    Frame(Option<u64>),
+    Planes(Vec<u64>),
+    /// A conversion that takes `ms` (tests of the converters' order and time), keyed `k`.
+    #[cfg(test)]
+    Sleep(u64, u64),
+}
+// SAFETY: Direct3D 12 resources may be used from any thread.
+unsafe impl Send for Conv {}
+
+/// The gate fence and the copy queue that signals it.
+struct Gate(windows::Win32::Graphics::Direct3D12::ID3D12Fence, std::sync::OnceLock<windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue>);
+// SAFETY: Direct3D 12 fences and queues may be used from any thread.
+unsafe impl Send for Gate {}
+unsafe impl Sync for Gate {}
+
+/// The queue and the last ticket given.
+/// (queued, last ticket, the keys of the conversions running: one texture's in order).
+#[allow(clippy::type_complexity)]
+static CONV: Mutex<(std::collections::VecDeque<(Conv, u64, std::time::Instant)>, u64, Vec<u64>)> = Mutex::new((std::collections::VecDeque::new(), 0, Vec::new()));
+/// The converters' items now: (kind, ticket, since).
+static CONV_NOW: Mutex<Vec<(&'static str, u64, std::time::Instant)>> = Mutex::new(Vec::new());
+/// Tickets finished above the last passed (they pass once every earlier one has).
+static FINISHED: Mutex<(u64, std::collections::BTreeSet<u64>)> = Mutex::new((0, std::collections::BTreeSet::new()));
+/// Converter threads: conversions of different textures run at once (ea1: one thread at 16 ms
+/// an unmap left 74 queued and the game's submits waiting up to 0.9 s).
+const CONVERTERS: usize = 4;
+
+/// What orders a conversion: those of one texture run one at a time, in the order handed.
+fn key(c: &Conv) -> u64 {
+    match c {
+        Conv::Mapped(va, ..) => *va,
+        Conv::Frame(Some(va)) => *va,
+        Conv::Frame(None) => 1,
+        Conv::Planes(p) => p.first().copied().unwrap_or(2),
+        #[cfg(test)]
+        Conv::Sleep(k, _) => *k,
+    }
+}
+static PASSED_TO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONV_READY: std::sync::Condvar = std::sync::Condvar::new();
+static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
+static CONVERTER: Once = Once::new();
+static HANDED: host::Counter = host::Counter::new("stream: conversions the game's threads handed to the converter (no wire lock on their thread)");
+static GATED: host::Counter = host::Counter::new("stream: handed conversions the game's next lists wait for (gate fence tickets)");
+static ON_CALLER: host::Counter = host::Counter::new("stream: conversions run on the game's thread (no device yet, or VICTORY_STREAM_CONVERTER=0)");
+static CONV_PANICKED: host::Counter = host::Counter::new("stream: handed conversions that panicked (their ticket still passed)");
+static GATE_ON_PROCESSOR: host::Counter = host::Counter::new("stream: gate tickets passed on the processor (no copy queue yet)");
+
+fn gate() -> Option<&'static Gate> {
+    if let Some(g) = GATE.get() {
+        return Some(g);
+    }
+    let f = unsafe { gfx::device()?.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok()?;
+    let _ = GATE.set(Gate(f, std::sync::OnceLock::new()));
+    GATE.get()
+}
+
+fn converter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STREAM_CONVERTER").map_or(true, |v| v != "0"))
+}
+
+/// Hands `c` to the converter (`gated`: with a ticket the game's next lists wait for). Err
+/// gives it back to be done on the calling thread.
+fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
+    if !converter_on() {
+        ON_CALLER.hit();
+        return Err(c);
+    }
+    let Some(g) = gate() else {
+        ON_CALLER.hit();
+        return Err(c);
+    };
+    let t = {
+        let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+        let t = if gated {
+            q.1 += 1;
+            q.1
+        } else {
+            0
+        };
+        q.0.push_back((c, t, std::time::Instant::now()));
+        t
+    };
+    CONVERTER.call_once(|| {
+        for k in 0..CONVERTERS {
+            std::thread::Builder::new().name(format!("stream converter {k}")).spawn(converter).expect("a converter thread");
+        }
+    });
+    CONV_READY.notify_all();
+    HANDED.hit();
+    if t != 0 {
+        GATED.hit();
+        gfx::wait_before_next_submits(&g.0, t);
+    }
+    Ok(())
+}
+
+fn converter() {
+    loop {
+        // The first queued whose texture no other converter is on.
+        let (c, t, at, k) = {
+            let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(i) = q.0.iter().position(|x| !q.2.contains(&key(&x.0))) {
+                    let x = q.0.remove(i).unwrap();
+                    let k = key(&x.0);
+                    q.2.push(k);
+                    break (x.0, x.1, x.2, k);
+                }
+                q = CONV_READY.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let kind = match c {
+            Conv::Mapped(..) => "a first map",
+            Conv::Frame(Some(_)) => "an unmap",
+            Conv::Frame(None) => "the once-a-frame pass",
+            Conv::Planes(_) => "a Bink decode",
+            #[cfg(test)]
+            Conv::Sleep(..) => "a test's sleep",
+        };
+        let started = std::time::Instant::now();
+        CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).push((kind, t, started));
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match c {
+            Conv::Mapped(va, res, d) => texture_mapped_now(va, &res, &d),
+            Conv::Frame(only) => mapped_frame_now(only),
+            Conv::Planes(p) => bink_decoded_now(&p),
+            #[cfg(test)]
+            Conv::Sleep(_, ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+        }));
+        if done.is_err() {
+            CONV_PANICKED.hit();
+        }
+        CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !(x.1 == t && x.2 == started));
+        {
+            let mut q = CONV.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = q.2.iter().position(|&x| x == k) {
+                q.2.swap_remove(i);
+            }
+        }
+        CONV_READY.notify_all();
+        if t != 0 {
+            finished(t);
+            host::meter::count("stream: gate ticket microseconds, handed to passed", at.elapsed().as_micros() as u64, false);
+        }
+    }
+}
+
+/// Ticket `t`'s conversion is done: the tickets up to the highest with every earlier one done
+/// pass (one signal for them, in order, whichever converter finished first).
+fn finished(t: u64) {
+    let mut f = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    f.1.insert(t);
+    let mut hi = f.0;
+    while f.1.remove(&(hi + 1)) {
+        hi += 1;
+    }
+    if hi > f.0 {
+        if std::panic::catch_unwind(|| pass(hi)).is_err() {
+            CONV_PANICKED.hit();
+            // The gate never left behind: passed on the processor.
+            if let Some(g) = GATE.get() {
+                let _ = unsafe { g.0.Signal(hi) };
+            }
+        }
+        f.0 = hi;
+        PASSED_TO.store(hi, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Ticket `t` passed: signalled on the copy queue after what the conversion submitted there
+/// (its batch submitted first).
+fn pass(t: u64) {
+    let g = GATE.get().expect("a ticket without its gate");
+    let q = {
+        let mut w = wire_lock!();
+        match live(&mut w).and_then(|l| l.card.as_mut()) {
+            Some(c) => {
+                let _ = c.flush();
+                Some(g.1.get_or_init(|| c.copy_queue()))
+            }
+            None => g.1.get(),
+        }
+    };
+    let signalled = q.is_some_and(|q| unsafe { q.Signal(&g.0, t) }.is_ok());
+    if !signalled {
+        // Nothing was copied for any ticket yet (no card), or the queue refused: the gate passes
+        // here, never left behind.
+        GATE_ON_PROCESSOR.hit();
+        let _ = unsafe { g.0.Signal(t) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Handed conversions pass their tickets in order, whatever they did (here: no pool, so
+    /// each does nothing), and the gate reaches the last ticket on the copy queue; the caller
+    /// takes no wire lock.
+    #[test]
+    fn handed_conversions_pass_the_gate_in_order() {
+        // Not beside the other test of the wire lock's timing (both hold the one lock).
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }) }.unwrap();
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let gate = Gate(fence.clone(), std::sync::OnceLock::new());
+        let _ = gate.1.set(q);
+        assert!(GATE.set(gate).is_ok(), "the gate is this test's");
+        // The lock held here the whole time: a hand must not need it.
+        let held = wire_lock!();
+        let (handed, gated) = (HANDED.get(), GATED.get());
+        for k in 0..5u64 {
+            assert!(hand(Conv::Frame(Some(0x1000 * k)), true).is_ok());
+        }
+        assert!(hand(Conv::Frame(None), false).is_ok());
+        assert_eq!((HANDED.get() - handed, GATED.get() - gated), (6, 5));
+        drop(held);
+        let t = std::time::Instant::now();
+        while unsafe { fence.GetCompletedValue() } < 5 {
+            assert!(t.elapsed().as_secs() < 20, "the gate reached {}", unsafe { fence.GetCompletedValue() });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(unsafe { fence.GetCompletedValue() }, 5, "the last ticket, in order");
+        assert_eq!(CONV.lock().unwrap().1, 5);
+        // ea1's backlog in small: 24 gated conversions of 10 ms each, of different textures,
+        // pass in order; with the converters together the last passes in about a quarter of
+        // the 240 ms one converter takes.
+        let first = CONV.lock().unwrap().1;
+        let t = std::time::Instant::now();
+        for k in 0..24u64 {
+            assert!(hand(Conv::Sleep(0x10_0000 + k, 10), true).is_ok());
+        }
+        while unsafe { fence.GetCompletedValue() } < first + 24 {
+            assert!(t.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let took = t.elapsed().as_millis();
+        eprintln!("24 conversions of 10 ms: the last ticket passed after {took} ms ({CONVERTERS} converters; one would take 240 ms)");
+        assert!(took < 160, "{took} ms");
+        // One texture's conversions stay in order and one at a time.
+        let t = std::time::Instant::now();
+        for _ in 0..4 {
+            assert!(hand(Conv::Sleep(0x20_0000, 10), true).is_ok());
+        }
+        while unsafe { fence.GetCompletedValue() } < first + 28 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(t.elapsed().as_millis() >= 40, "one texture's four ran one at a time");
+        // The game thread's cost of a gated hand (queue, ticket, gfx's wait list: none here).
+        let n = 2000u64;
+        let t = std::time::Instant::now();
+        for k in 0..n {
+            assert!(hand(Conv::Frame(Some(k)), true).is_ok());
+        }
+        let per = t.elapsed().as_nanos() as f64 / n as f64 / 1000.0;
+        eprintln!("a gated hand: {per:.2} us on the calling thread");
+        assert!(per < 50.0, "{per} us a hand");
+    }
+
+    /// Eight below-normal threads taking the lock for 200 us each, back to back (the stream
+    /// workers); a normal thread's takes wait about one hold with the step-aside, and longer
+    /// without it. A wall-clock measurement of the step-aside, which is off (gate5u): run by
+    /// name on a quiet machine (`--ignored`); beside the suite its worst wait is the machine's.
+    #[test]
+    #[ignore]
+    fn a_normal_thread_takes_the_lock_ahead_of_the_workers() {
+        // Not beside the other test of the wire lock's timing (both hold the one lock).
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }.unwrap();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _g = wire_lock!();
+                        let t = std::time::Instant::now();
+                        while t.elapsed() < std::time::Duration::from_micros(200) {}
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let measure = || {
+            let mut worst = 0u128;
+            let mut sum = 0u128;
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                drop(wire_lock!());
+                let w = t.elapsed().as_micros();
+                sum += w;
+                worst = worst.max(w);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            (sum / 20, worst)
+        };
+        PRIORITY_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        let before = measure();
+        PRIORITY_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        let after = measure();
+        PRIORITY_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        eprintln!("a normal thread's wait for the lock behind 8 workers: {} us mean, {} us worst without the step-aside; {} us mean, {} us worst with it", before.0, before.1, after.0, after.1);
+        assert!(after.0 <= before.0, "{after:?} against {before:?}");
+        assert!(after.1 < 5_000, "worst {} us", after.1);
+    }
+
+    /// A wait of over 2 s for the wire lock is logged with the holder's site; the waiter then
+    /// gets the lock when the holder lets go.
+    #[test]
+    fn a_long_wait_for_the_wire_lock_names_its_holder() {
+        let before = LONG_WAITS.get();
+        let held = wire_lock!();
+        let t = std::thread::spawn(|| {
+            let _g = wire_lock!();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2700));
+        assert_eq!(HOLDER.lock().unwrap().0.split(':').next(), Some(file!()), "the holder's site is recorded");
+        assert!(WAITING.load(std::sync::atomic::Ordering::Relaxed) >= 1, "the waiter blocks");
+        drop(held);
+        t.join().unwrap();
+        assert!(LONG_WAITS.get() > before, "the long wait was counted");
+    }
+
+    use super::*;
+    use std::ffi::c_void;
+
+    fn export(name: &str) -> *const c_void {
+        mem::exports().iter().find(|e| e.name == name).unwrap_or_else(|| panic!("mem has no {name}")).addr
+    }
+
+    /// The whole chain on the processor, through mem's own answers to the game's calls: the
+    /// pair and the pool's pages (the classes the game declares), a scatter map into the
+    /// processor window and a map into the GPU window, a DirectStorage completion by page list,
+    /// then a buffer bound there: the pool counts the pages, the bytes land in the game's
+    /// pages, and the described range is sent (to the stand-in card: no device in this test).
+    #[test]
+    fn mem_events_page_list_completion_and_a_bind_reach_the_card_step() {
+        type Alloc = extern "system" fn(usize, usize, u32, u64, u32) -> usize;
+        type Pages = unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32;
+        type Scatter = unsafe extern "system" fn(*const u64, usize, *const u64) -> i32;
+        let (alloc, pages, scatter): (Alloc, Pages, Scatter) = unsafe {
+            (
+                std::mem::transmute(export("XMemVirtualAlloc")),
+                std::mem::transmute(export("XMemAllocatePhysicalPages")),
+                std::mem::transmute(export("XMemMapPhysicalPagesScatter")),
+            )
+        };
+        start();
+        // exe: X-74, X-76 (the pair's classes and the pool's page allocation), as mem answers them.
+        let window = 1usize << 30;
+        let cpu = alloc(0, window, 0x20402000, 0x21, 0x4);
+        let gpu = alloc(0, window, 0x20402000, 0x3, 0x801);
+        assert!(cpu != 0 && gpu != 0);
+        let mut n = 4u64;
+        let mut p = vec![0u64; 4];
+        assert_eq!(unsafe { pages(0x380, &mut n, p.as_mut_ptr()) }, 1);
+        let w = mem::pool_windows().expect("mem knows the pool");
+        assert_eq!((w.cpu, w.gpu, w.pages), (cpu, gpu, 4));
+
+        // A resource: tile 2 system (processor only), tiles 3-4 graphics (both windows).
+        let vas: Vec<u64> = [2u64, 3, 4].iter().map(|t| (cpu + *t as usize * mem::PAGE) as u64).collect();
+        assert_eq!(unsafe { scatter(vas.as_ptr(), 3, p[..3].as_ptr()) }, 1);
+        assert!(mem::map_pages(gpu + 3 * mem::PAGE, &p[1..3]));
+        {
+            let g = wire_lock!();
+            let l = g.as_ref().expect("the pool came alive at the first event");
+            assert_eq!((l.pool.system_pages, l.pool.graphics_pages), (1, 2));
+        }
+
+        // A zlib request into pages p[1], p[2] by page list, from 0x100 into the first page.
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 13 >> 3) as u8).collect();
+        let mut z = vec![0x78, 0x01];
+        for (k, c) in data.chunks(65535).enumerate() {
+            z.push(u8::from(k == 1));
+            z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+            z.extend_from_slice(c);
+        }
+        z.extend_from_slice(&host::inflate::adler32(&data).to_be_bytes());
+        let list = [p[1], p[2]];
+        let r = crate::dstorage::Request::to_page_list(1 | 1 << 21 | 1 << 22, list.as_ptr() as u64, 0x100, data.len() as u32, z.as_ptr() as u64, z.len() as u32);
+        assert_eq!(crate::dstorage::run_now(&r), 0);
+        let seen = unsafe { std::slice::from_raw_parts((cpu + 3 * mem::PAGE + 0x100) as *const u8, data.len()) };
+        assert!(seen == &data[..], "the bytes are in the game's pages, at the processor window");
+        let at_gpu = unsafe { std::slice::from_raw_parts((gpu + 3 * mem::PAGE + 0x100) as *const u8, data.len()) };
+        assert!(at_gpu == &data[..], "and at the GPU window");
+
+        // A bind of that range: arrived and described, so it goes to the card step once.
+        let before = NO_CARD.get();
+        on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
+        on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 3 * mem::PAGE + 0x100) as u64, len: data.len() as u64 });
+        assert_eq!(NO_CARD.get(), before + 1);
+        // A worker reads the range through mem's own view of the pages, in a row or gathered.
+        let va = (gpu + 3 * mem::PAGE + 0x100) as u64;
+        let pages = wire_lock!().as_ref().unwrap().pool.pages_of(va, data.len() as u64).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(source(&pages, va, data.len() as u64).unwrap()[..] == data[..], "the range through mem's view");
+        let at: Vec<*mut u8> = pages.iter().map(|&p| mem::page_bytes(mem::pool_page_number(p).unwrap()).unwrap()).collect();
+        assert!(gather(&at, 0x100, data.len()) == data, "and gathered page by page");
+        // Leaving the GPU window turns the two graphics pages back into system pages.
+        mem::unmap_pages(gpu + 3 * mem::PAGE, 2);
+        let g = wire_lock!();
+        assert_eq!((g.as_ref().unwrap().pool.system_pages, g.as_ref().unwrap().pool.graphics_pages), (3, 0));
+    }
+}

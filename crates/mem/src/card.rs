@@ -1,0 +1,798 @@
+//! The write-only pool's home (PLAN section 5, first bullet).
+//!
+//! The game takes its pool at boot and keeps whatever address it is given. That boot runs from
+//! the first C++ static initializer, long before the game creates its device (exe: X-77), and
+//! calls D3D12ConfigureVirtualMemoryX just before the pools (X-74). So unless `gfx` makes the real
+//! device at that call, a fallback must hold the address first. So the address is chosen
+//! at the call, at the top of the window [4 GiB, 2^37) on the 2 MiB line, with PC memory there as the
+//! fallback until `gfx` hands down the device (in the game the device comes first). Then the pool moves onto processor-writable card
+//! heaps (GPU upload heaps) mapped end to end at that same address: every other free range large
+//! enough to take a heap is reserved for the moment of the mapping (the fence), so the driver's
+//! only choice is ours. Bytes the game wrote meanwhile are carried over once. If the card cannot
+//! give that (no GPU upload heaps, or a mapping elsewhere), the pool stays in PC memory, counted
+//! and logged.
+
+use std::sync::Mutex;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+/// The window the pool lives in: below 2^37 two card heaps map end to end (PROBES, "Pool as two heaps").
+pub const WINDOW: (usize, usize) = (1 << 32, 1 << 37);
+const LINE: usize = 2 << 20;
+/// One processor-writable card allocation stays card memory up to about 2,150 MB on this card
+/// (PROBES C, size sweep): a real limit of the card, so the pool is split into heaps of at most 2 GiB.
+const MAX_HEAP: usize = 2 << 30;
+/// Free room kept beside each heap's hole while the fence is up: none. A hole of exactly the
+/// heap's size leaves the driver one place for it (card and WARP: `card_small_heaps`, 32 MiB and
+/// up land there). With 2 MiB of slack WARP put heap 1 at the hole's high end in 2 of 7 game runs.
+const SLACK: usize = 0;
+
+static ON_CARD: host::Counter = host::Counter::new("mem: write-only pool moved onto GPU upload heaps (card memory)");
+static ON_UPLOAD: host::Counter = host::Counter::new("mem: write-only pool moved onto upload heaps in PC memory (no GPU upload heaps: slow form)");
+static STAYS_PC: host::Counter = host::Counter::new("mem: write-only pool stays in PC memory (card heaps not placed: slow form)");
+static CARRIED: host::Counter = host::Counter::new("mem: write-only pool 64 KiB blocks carried over to the card");
+
+struct Dev(ID3D12Device);
+unsafe impl Send for Dev {}
+
+struct Heaps(Vec<(usize, ID3D12Heap, ID3D12Resource)>);
+unsafe impl Send for Heaps {}
+
+struct Pool {
+    base: usize,
+    size: usize,
+    heaps: Heaps,
+    card: bool,
+}
+
+static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
+/// Extra heap flags for the pool's heaps: the probes try D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.
+static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+/// The write-only pool's bytes on its heaps, and whether those are card memory (GPU upload).
+pub(crate) fn pool_bytes() -> (usize, bool) {
+    match POOL.lock().unwrap().as_ref() {
+        Some(p) if !p.heaps.0.is_empty() => (p.size, p.card),
+        _ => (0, false),
+    }
+}
+
+/// `VICTORY_MEM_POOL_IN_PC=1`: the write-only pool stays the game's own PC memory, opened as a
+/// heap for the card at its first bind (the slow form, every bind counted): no fence and so no
+/// driver wait at boot (15-30 s), and 2.2 GB of the card left to what it renders. Nothing else
+/// is fenced either (the graphics heap, the placeholder area's pieces, the uncached commits stay
+/// PC memory opened for the card): the driver's wait comes at the first fenced heap, whichever
+/// it is (gate5e: the graphics heap's move waited past the game's 18 s watchdog). The buffer
+/// over opened memory takes unordered access (the game's views into the pool, gate5a); an upload
+/// heap's does not. Tests set it with `set_in_pc`.
+static IN_PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub(crate) fn in_pc() -> bool {
+    *IN_PC.get_or_init(|| std::env::var("VICTORY_MEM_POOL_IN_PC").as_deref() == Ok("1"))
+}
+#[cfg(test)]
+pub(crate) fn set_in_pc() {
+    let _ = IN_PC.set(true);
+}
+
+/// The game's write-only pool request: an address at the top of the window. With the device
+/// already handed down the pool goes straight onto the card; else PC memory stands there for now.
+pub(crate) fn write_only_pool(size: usize) -> usize {
+    let size = size.div_ceil(LINE) * LINE;
+    let mut pool = POOL.lock().unwrap();
+    if pool.is_some() {
+        host::log!("mem: a second write-only pool of {} MiB: plain PC memory in the window", size >> 20);
+        gap!("mem: a second write-only pool");
+        let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+        let mut p = [crate::address_requirements(&mut req)];
+        return unsafe { VirtualAlloc2(None, None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE.0, Some(&mut p)) as usize };
+    }
+    let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+    let mut p = [crate::address_requirements(&mut req)];
+    let dev = DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone());
+    // The pool's range and a slack line after it (see `place`), reserved together.
+    let base = unsafe { VirtualAlloc2(None, None, size + SLACK, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_NOACCESS.0, Some(&mut p)) as usize };
+    if base == 0 {
+        return 0;
+    }
+    // In PC memory (`in_pc`): the game's own memory, opened for the card at its first bind.
+    let dev = dev.filter(|_| !in_pc());
+    // Only the address is needed when the card takes the pool at once: no fallback, nothing to carry.
+    if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        release(base);
+        return 0;
+    }
+    *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()), card: false });
+    if in_pc() {
+        host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (VICTORY_MEM_POOL_IN_PC=1: no fence, no driver wait, none of the card's memory)", size >> 20);
+    }
+    if let Some(d) = dev {
+        place(&d, pool.as_mut().unwrap(), true);
+    }
+    base
+}
+
+/// `gfx` calls this once with the real device, at its D3D12ConfigureVirtualMemoryX answer, before
+/// any XMem call (exe: X-74, X-77); the write-only pool then goes onto the card at its own call.
+/// Called after the pool, it moves the pool onto the card now.
+///
+/// Hazard: between freeing the fallback PC memory and the driver's mapping, another thread's allocation of
+/// a heap's size or more fails (the fence), and one that lands in the freed range makes the
+/// placement fail (then the pool stays in PC memory). Best called before the game starts its
+/// worker threads.
+pub fn attach_device(dev: &ID3D12Device) {
+    *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
+    crate::budget::start(dev);
+    if let Some(p) = POOL.lock().unwrap().as_mut() {
+        if p.heaps.0.is_empty() && !in_pc() {
+            place(dev, p, false);
+        }
+    }
+    crate::resources::graphics_heap_mapped(None);
+}
+
+/// The device `gfx` handed down, for opening PC memory as heaps.
+pub(crate) fn device() -> Option<ID3D12Device3> {
+    use windows::core::Interface;
+    DEVICE.lock().unwrap().as_ref().and_then(|d| d.0.cast().ok())
+}
+
+pub(crate) fn device0() -> Option<ID3D12Device> {
+    DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone())
+}
+
+/// The card heaps behind the write-only pool: (address, heap, the buffer over the whole heap).
+pub fn write_only_heaps() -> Vec<(usize, ID3D12Heap, ID3D12Resource)> {
+    POOL.lock().unwrap().as_ref().map(|p| p.heaps.0.clone()).unwrap_or_default()
+}
+
+pub(crate) fn pool_line() -> String {
+    match POOL.lock().unwrap().as_ref() {
+        None => "not made".into(),
+        Some(p) if p.heaps.0.is_empty() => format!("{} MiB at {:#x}, PC memory", p.size >> 20, p.base),
+        Some(p) => format!("{} MiB at {:#x}, {} {} heaps", p.size >> 20, p.base, p.heaps.0.len(), if p.card { "GPU upload" } else { "upload (PC memory)" }),
+    }
+}
+
+/// The pool's parts: at most `MAX_HEAP` each, on the 2 MiB line, end to end.
+fn parts(size: usize) -> Vec<(usize, usize)> {
+    let n = size.div_ceil(MAX_HEAP);
+    let each = (size / n).div_ceil(LINE) * LINE;
+    (0..n).map(|i| (i * each, if i + 1 == n { size - i * each } else { each })).collect()
+}
+
+pub(crate) fn reserve_at(va: usize, len: usize) -> bool {
+    unsafe { VirtualAlloc2(None, Some(va as _), len, MEM_RESERVE, PAGE_NOACCESS.0, None) as usize == va }
+}
+
+pub(crate) fn release(va: usize) {
+    unsafe {
+        let _ = VirtualFree(va as _, 0, MEM_RELEASE);
+    }
+}
+
+/// Reserve every free range of at least `min` bytes, except `[keep, keep+keep_len)`.
+pub(crate) static FENCES: host::Counter = host::Counter::new("mem: address-space fences raised for a card heap's placement (the driver's one-time wait comes at the first)");
+pub(crate) fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
+    FENCES.hit();
+    let mut si = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut si) };
+    let (mut va, top) = (si.lpMinimumApplicationAddress as usize, si.lpMaximumApplicationAddress as usize);
+    let mut held = Vec::new();
+    while va < top {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        if unsafe { VirtualQuery(Some(va as _), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (b, e) = (mbi.BaseAddress as usize, mbi.BaseAddress as usize + mbi.RegionSize);
+        if mbi.State == MEM_FREE {
+            // Free ranges start on the 64 KiB line already; cut out the one we keep.
+            for (lo, hi) in [(b, e.min(keep)), (b.max(keep + keep_len), e)] {
+                // A reservation starts on the 64 KiB line; a free range may not.
+                let (lo, hi) = (lo.next_multiple_of(crate::PAGE), hi & !(crate::PAGE - 1));
+                if hi > lo && hi - lo >= min {
+                    if reserve_at(lo, hi - lo) {
+                        held.push(lo);
+                    } else {
+                        host::log!("mem: fence: {} MiB free at {lo:#x} not reserved: {:?}", (hi - lo) >> 20, unsafe { windows::Win32::Foundation::GetLastError() });
+                    }
+                }
+            }
+        }
+        va = e;
+    }
+    held
+}
+
+pub(crate) fn upload_heap_type(dev: &ID3D12Device) -> D3D12_HEAP_TYPE {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    let ok = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &mut o as *mut _ as _, size_of_val(&o) as u32) }.is_ok();
+    if ok && o.GPUUploadHeapSupported.as_bool() { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_UPLOAD }
+}
+
+/// One heap of `len` bytes, a buffer over all of it, mapped: (heap, buffer, processor address).
+/// Also returns the milliseconds of CreateHeap, CreatePlacedResource and Map.
+pub(crate) fn make_heap(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, len: usize, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, usize, [f64; 3])> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: len as u64,
+        Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+        Alignment: 0,
+        Flags: flags,
+    };
+    let gpu_upload = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
+    let buf = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        // The card reads and writes the pool (native-memory.md); an upload heap in PC memory allows reads only.
+        Flags: if gpu_upload { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let state = if gpu_upload { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_GENERIC_READ };
+    unsafe {
+        let t = std::time::Instant::now();
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&desc, &mut heap)?;
+        let t1 = t.elapsed().as_secs_f64() * 1e3;
+        let heap = heap.unwrap();
+        let mut res: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&heap, 0, &buf, state, None, &mut res)?;
+        let t2 = t.elapsed().as_secs_f64() * 1e3;
+        let res = res.unwrap();
+        let mut p = std::ptr::null_mut();
+        res.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p))?;
+        Ok((heap, res, p as usize, [t1, t2 - t1, t.elapsed().as_secs_f64() * 1e3 - t2]))
+    }
+}
+
+/// Commits the card reads and the processor only writes (the "write-only commit, uncached"
+/// class): each on its own GPU upload heap from the start, card memory as a PC game keeps its
+/// upload data, with nothing to carry. Kept for the run.
+static COMMITS: Mutex<Vec<Heaps>> = Mutex::new(Vec::new());
+static COMMIT_ON_CARD: host::Counter = host::Counter::new("mem: write-only uncached commits made on GPU upload heaps (card memory)");
+static COMMIT_IN_PC: host::Counter = host::Counter::new("mem: write-only uncached commits left in PC memory (slow form: no device, no GPU upload heaps, or the =0 fallback)");
+
+/// Whether the commit at `base` lives on a GPU upload heap.
+pub(crate) fn commit_on_card_at(base: usize) -> bool {
+    COMMITS.lock().unwrap().iter().any(|h| h.0.first().is_some_and(|x| x.0 == base))
+}
+
+/// A processor-written, card-read commit of `size` bytes on a GPU upload heap: its address, or
+/// None (then the caller commits PC memory). Below 4 GiB when asked, fenced as the pool is.
+/// `VICTORY_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
+pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
+    let made = (|| {
+        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || in_pc() {
+            return None;
+        }
+        let dev = device0()?;
+        if upload_heap_type(&dev) != D3D12_HEAP_TYPE_GPU_UPLOAD {
+            return None;
+        }
+        let len = size.div_ceil(crate::PAGE) * crate::PAGE;
+        let (heap, res, at) = if below_4g {
+            let mut req = MEM_ADDRESS_REQUIREMENTS { HighestEndingAddress: 0xFFFF_FFFFusize as _, Alignment: crate::PAGE, ..Default::default() };
+            let mut p = [crate::address_requirements(&mut req)];
+            let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+            if hole == 0 {
+                return None;
+            }
+            release(hole);
+            let f = fence(len, hole, len);
+            let r = make_heap(&dev, D3D12_HEAP_TYPE_GPU_UPLOAD, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+            for x in f {
+                release(x);
+            }
+            let (heap, res, at, _) = r.ok()?;
+            if at != hole {
+                host::log!("mem: a write-only uncached commit's card heap mapped at {at:#x}, not below 4 GiB at {hole:#x}");
+                return None;
+            }
+            (heap, res, at)
+        } else {
+            let (heap, res, at, _) = make_heap(&dev, D3D12_HEAP_TYPE_GPU_UPLOAD, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).ok()?;
+            (heap, res, at)
+        };
+        crate::set_home(at, len, &res, 0);
+        COMMITS.lock().unwrap().push(Heaps(vec![(at, heap, res)]));
+        Some(at)
+    })();
+    if made.is_some() { COMMIT_ON_CARD.hit() } else { COMMIT_IN_PC.hit() };
+    made
+}
+
+/// `fresh`: the range is only reserved (nothing written yet, nothing to carry over).
+fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
+    let (base, size) = (pool.base, pool.size);
+    crate::census::opening(base, size);
+    let ty = upload_heap_type(dev);
+    if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
+        host::log!("mem: write-only pool: this adapter has no GPU upload heaps; upload heaps in PC memory");
+    }
+    let t = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    // What the game wrote before the device came, carried over once.
+    let blocks: Vec<(usize, Vec<u8>)> = (0..if fresh { 0 } else { size / crate::PAGE })
+        .filter_map(|i| {
+            let b = unsafe { std::slice::from_raw_parts((base + i * crate::PAGE) as *const u8, crate::PAGE) };
+            b.iter().any(|&x| x != 0).then(|| (i * crate::PAGE, b.to_vec()))
+        })
+        .collect();
+    let parts = parts(size);
+    let min = parts.iter().map(|p| p.1).min().unwrap();
+    let end = base + size + SLACK;
+    release(base);
+    let scan_ms = ms(t);
+    let (mut fence_ms, mut unfence_ms, mut n_fenced) = (0.0, 0.0, 0);
+    let mut heap_ms = Vec::new();
+    let mut heaps = Vec::new();
+    let mut why = None;
+    for (i, &(off, len)) in parts.iter().enumerate() {
+        // This heap's hole: its own range and the slack line after it; the rest held or fenced.
+        let (lo, hi) = (base + off, base + off + len + SLACK);
+        let hold = hi < end && reserve_at(hi, end - hi);
+        let t = std::time::Instant::now();
+        let fenced = fence(min, lo, hi - lo);
+        fence_ms += ms(t);
+        n_fenced += fenced.len();
+        let extra = D3D12_HEAP_FLAGS(POOL_HEAP_FLAGS.load(std::sync::atomic::Ordering::Relaxed));
+        let made = make_heap(dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | extra);
+        let t = std::time::Instant::now();
+        for f in fenced {
+            release(f);
+        }
+        if hold {
+            release(hi);
+        }
+        unfence_ms += ms(t);
+        match made {
+            Ok((h, r, p, tm)) if p == base + off => {
+                heap_ms.push(tm);
+                heaps.push((p, h, r))
+            }
+            Ok((_, _, p, _)) => {
+                why = Some(format!("heap {i} mapped at {p:#x}, not {:#x}", base + off));
+                break;
+            }
+            Err(e) => {
+                why = Some(format!("heap {i}: {e}"));
+                break;
+            }
+        }
+    }
+    // The driver's first heap under a fenced address space waits once (about 15 s on the card,
+    // measured by the first_heap probes; not size, not zeroing). Named so a run reads it as load time.
+    if let Some(first) = heap_ms.first().filter(|h| h[0] > 1000.0) {
+        host::log!("mem: the driver's one-time wait under a fenced address space: {:.0} ms (load time)", first[0]);
+    }
+    host::log!(
+        "mem: write-only pool placement: carry-over scan {scan_ms:.0} ms; fence of {n_fenced} ranges {fence_ms:.0} ms, released in {unfence_ms:.0} ms; heaps (create, place, map) ms: {}",
+        heap_ms.iter().map(|h| format!("{:.0}/{:.0}/{:.0}", h[0], h[1], h[2])).collect::<Vec<_>>().join(", ")
+    );
+    if let Some(why) = why {
+        // Back to PC memory at the same address. Everything not yet a heap is free or held; the
+        // driver gives a dropped heap's range back late, so wait for it (up to 10 s, load time).
+        drop(heaps);
+        let t = std::time::Instant::now();
+        let mut back = 0;
+        while back != base && t.elapsed().as_secs() < 10 {
+            back = unsafe { VirtualAlloc2(None, Some(base as _), size + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, None) as usize };
+            if back != base {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let back = if back == base && !unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() { back } else { 0 };
+        if back != base {
+            host::log!("mem: write-only pool: {why}; and its PC memory at {base:#x} could not be taken back");
+            gap!("mem: write-only pool lost its address");
+            return;
+        }
+        for (off, b) in &blocks {
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };
+        }
+        crate::census::remade(base, size);
+        STAYS_PC.hit();
+        host::log!("mem: write-only pool: {why}; stays in PC memory at {base:#x}");
+        return;
+    }
+    for (off, b) in &blocks {
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };
+    }
+    if !blocks.is_empty() {
+        CARRIED.add(blocks.len() as u64);
+    }
+    crate::census::remade(base, size);
+    if ty == D3D12_HEAP_TYPE_GPU_UPLOAD { ON_CARD.hit() } else { ON_UPLOAD.hit() };
+    host::log!(
+        "mem: write-only pool {} MiB at {base:#x}: {} {} heaps end to end, {} blocks carried over",
+        size >> 20,
+        heaps.len(),
+        if ty == D3D12_HEAP_TYPE_GPU_UPLOAD { "GPU upload" } else { "upload" },
+        blocks.len()
+    );
+    // Under pressure streamed textures give way first, never the pool (PLAN section 5).
+    if let Ok(d1) = windows::core::Interface::cast::<ID3D12Device1>(dev) {
+        let objs: Vec<Option<ID3D12Pageable>> = heaps.iter().map(|(_, h, _)| windows::core::Interface::cast(h).ok()).collect();
+        let pri = vec![D3D12_RESIDENCY_PRIORITY_HIGH; objs.len()];
+        if let Err(e) = unsafe { d1.SetResidencyPriority(objs.len() as u32, objs.as_ptr(), pri.as_ptr()) } {
+            host::log!("mem: write-only pool: residency priority not set: {e}");
+        }
+    }
+    // Each heap is an enclosing home: resources placed inside it register their own.
+    for (at, _, res) in &heaps {
+        crate::homes::set_outer_home(*at, unsafe { res.GetDesc() }.Width as usize, res, 0);
+    }
+    pool.heaps = Heaps(heaps);
+    pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
+}
+
+#[cfg(test)]
+pub(crate) mod probe {
+    //! The card part, run as a probe: `cargo test -p mem --lib card::probe -- --ignored --test-threads=1 --nocapture`.
+    //! `warp` runs on the software renderer (lane B runs it); `card` opens the real adapter (the orchestrator runs it).
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    pub(crate) fn device(warp: bool) -> ID3D12Device {
+        unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = if warp { f.EnumWarpAdapter().unwrap() } else { f.EnumAdapters(0).unwrap() };
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        }
+    }
+
+    /// `device_first`: the order lane C uses (the device at D3D12ConfigureVirtualMemoryX, then the
+    /// pool); else the pool first and the move later, with the game's bytes carried over.
+    fn run(warp: bool, device_first: bool) {
+        let size = 2200 << 20;
+        if device_first {
+            attach_device(&device(warp));
+        }
+        let t = std::time::Instant::now();
+        let base = write_only_pool(size);
+        println!("pool made in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        assert!(base >= WINDOW.0 && base + size <= WINDOW.1 && base % LINE == 0, "pool at {base:#x}");
+        unsafe {
+            *(base as *mut u64) = 0x5151;
+            *((base + size - 8) as *mut u64) = 0x7777;
+        }
+        if !device_first {
+            attach_device(&device(warp));
+        }
+        println!("{}", pool_line());
+        let h = write_only_heaps();
+        assert!(!h.is_empty(), "the pool stayed in PC memory: {}", pool_line());
+        assert_eq!(h[0].0, base);
+        for w in h.windows(2) {
+            let len = unsafe { w[0].2.GetDesc().Width } as usize;
+            assert_eq!(w[0].0 + len, w[1].0, "heaps not end to end");
+        }
+        unsafe {
+            assert_eq!(*(base as *const u64), 0x5151);
+            assert_eq!(*((base + size - 8) as *const u64), 0x7777);
+        }
+        // Placement is proven by the address; card memory only by the processor's read rate
+        // (PROBES C: about 25-45 MB/s from card memory, over 100 from PC memory).
+        for (va, _, r) in &h {
+            let len = unsafe { r.GetDesc().Width } as usize;
+            // 16 MB a place: at 12 MB/s from card memory the check itself would otherwise take most of the probe.
+            for at in [*va, *va + len - (16 << 20)] {
+                let t = std::time::Instant::now();
+                let s: u64 = unsafe { std::slice::from_raw_parts(at as *const u64, (16 << 20) / 8) }.iter().fold(0, |a, &x| a ^ x);
+                println!("read 16 MB at {at:#x}: {:.0} MB/s ({s:x})", 16.0 / t.elapsed().as_secs_f64());
+            }
+        }
+        assert_eq!(crate::home(base as u64).map(|g| g.offset), Some(0), "the pool's home");
+        // The run's honesty check on the same heaps: none on the card reads fast; WARP's are PC
+        // memory and must be caught.
+        let fast = crate::honest::check();
+        println!("honesty check: {fast} MB of the pool's heaps read like PC memory");
+        assert_eq!(fast > 0, warp, "the timed-read check");
+        if !warp {
+            assert!(POOL.lock().unwrap().as_ref().unwrap().card, "not GPU upload heaps: {}", pool_line());
+        }
+    }
+
+    /// What absorbs the first pool heap's wait. Each case runs in a process of its own (the wait
+    /// is once per process): a small GPU upload heap made first, unfenced or under a fence of its
+    /// own, or the pool's heaps made without zeroing. Then the pool, device first, as in a run.
+    fn first_heap(warp: bool, case: &str) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        let small = 64 << 20;
+        let t = std::time::Instant::now();
+        match case {
+            "unfenced" => drop(make_heap(&dev, ty, small, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).unwrap()),
+            "unfenced_big" => drop(make_heap(&dev, ty, 1100 << 20, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).unwrap()),
+            "fenced" => {
+                let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+                let mut p = [crate::address_requirements(&mut req)];
+                let hole = unsafe { VirtualAlloc2(None, None, small + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+                release(hole);
+                let f = fence(small, hole, small + SLACK);
+                let r = make_heap(&dev, ty, small, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+                for x in f {
+                    release(x);
+                }
+                drop(r.unwrap());
+            }
+            "not_zeroed" => POOL_HEAP_FLAGS.store(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0, std::sync::atomic::Ordering::Relaxed),
+            _ => unreachable!(),
+        }
+        println!("case {case}: before the pool {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        attach_device(&dev);
+        let t = std::time::Instant::now();
+        let base = write_only_pool(2200 << 20);
+        println!("case {case}: pool made in {:.0} ms ({})", t.elapsed().as_secs_f64() * 1e3, pool_line());
+        assert_eq!(write_only_heaps().first().map(|h| h.0), Some(base));
+    }
+
+    #[test]
+    #[ignore]
+    fn card_first_heap_unfenced_warmup() {
+        first_heap(false, "unfenced")
+    }
+
+    #[test]
+    #[ignore]
+    fn card_first_heap_unfenced_big_warmup() {
+        first_heap(false, "unfenced_big")
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_first_heap_unfenced_big_warmup() {
+        first_heap(true, "unfenced_big")
+    }
+
+    #[test]
+    #[ignore]
+    fn card_first_heap_fenced_warmup() {
+        first_heap(false, "fenced")
+    }
+
+    #[test]
+    #[ignore]
+    fn card_first_heap_not_zeroed() {
+        first_heap(false, "not_zeroed")
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_first_heap_unfenced_warmup() {
+        first_heap(true, "unfenced")
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_first_heap_fenced_warmup() {
+        first_heap(true, "fenced")
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_first_heap_not_zeroed() {
+        first_heap(true, "not_zeroed")
+    }
+
+    /// Where the time of making a pool heap goes: one 1,100 MiB GPU upload heap made four ways
+    /// (warm-up first), each timed by CreateHeap, CreatePlacedResource and Map.
+    fn heap_times(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        let len = 1100 << 20;
+        // A fenced case keeps one hole of the heap's size free (with no hole it can only fail: the
+        // first version of this probe did that, out of memory, on the card too).
+        let one = |flags: D3D12_HEAP_FLAGS, fenced: bool| {
+            let f = if fenced {
+                let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+                let mut p = [crate::address_requirements(&mut req)];
+                let hole = unsafe { VirtualAlloc2(None, None, len + SLACK, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+                release(hole);
+                fence(len, hole, len + SLACK)
+            } else {
+                Vec::new()
+            };
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: len as u64,
+                Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | flags,
+            };
+            let t = std::time::Instant::now();
+            let mut heap: Option<ID3D12Heap> = None;
+            let r = unsafe { dev.CreateHeap(&desc, &mut heap) };
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!("    CreateHeap flags {:#x} fenced {fenced} ({} ranges): {ms:.0} ms, {r:?}", flags.0, f.len());
+            for x in f {
+                release(x);
+            }
+            ms
+        };
+        let warm = one(D3D12_HEAP_FLAG_NONE, false);
+        println!("heap type {ty:?}; CreateHeap of 1100 MiB: first (warm-up) {warm:.0} ms");
+        for (name, flags) in [("zeroed", D3D12_HEAP_FLAG_NONE), ("CREATE_NOT_ZEROED", D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)] {
+            println!("  {name}: free {:.0} ms, fenced {:.0} ms", one(flags, false), one(flags, true));
+        }
+        let (_, _, _, tm) = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).unwrap();
+        println!("  make_heap (create/place/map): {:.0}/{:.0}/{:.0} ms", tm[0], tm[1], tm[2]);
+    }
+
+    /// With the fence up and one free hole of the heap's size plus `slack`, how long CreateHeap
+    /// takes and where in the hole the heap lands (the low end: bottom-up; the high end: top-down).
+    /// Two cases each of slack 0 and slack > 0, so a one-time cost of the first shows as such.
+    fn hole_times(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        let len = 1100 << 20;
+        for slack in [2usize << 20, 0, 64 << 20, 0] {
+            let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+            let mut p = [crate::address_requirements(&mut req)];
+            let hole = unsafe { VirtualAlloc2(None, None, len + slack, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+            release(hole);
+            let f = fence(LINE, hole, len + slack);
+            let t = std::time::Instant::now();
+            let r = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            for x in f {
+                release(x);
+            }
+            match r {
+                Ok((_, _, at, _)) => println!("slack {} MiB: {ms:.0} ms, heap at hole {:+#x} (high end would be {:+#x})", slack >> 20, at as isize - hole as isize, slack),
+                Err(e) => println!("slack {} MiB: {ms:.0} ms, {e}", slack >> 20),
+            }
+        }
+    }
+
+    /// Which heap sizes land in a fenced hole of their own size (smaller ones the driver may
+    /// cut from memory it already holds).
+    fn small_heaps(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        for len in [64usize << 10, 256 << 10, 1 << 20, 2 << 20, 4 << 20, 16 << 20, 24 << 20, 32 << 20, 48 << 20, 64 << 20, 256 << 20] {
+            let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
+            let mut p = [crate::address_requirements(&mut req)];
+            let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+            release(hole);
+            let f = fence(len, hole, len);
+            let t = std::time::Instant::now();
+            let r = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_NONE);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            for x in f {
+                release(x);
+            }
+            match r {
+                Ok((.., at, _)) => println!("{} KiB: {ms:.0} ms, {}", len >> 10, if at == hole { "in the hole".to_string() } else { format!("elsewhere ({at:#x})") }),
+                Err(e) => println!("{} KiB: {ms:.0} ms, {e}", len >> 10),
+            }
+        }
+    }
+
+    /// Whether a GPU upload heap of the graphics heap's size lands at a chosen address below 4 GiB
+    /// (the graphics heap's home on the card, lane C's proposal), fenced as the pool is.
+    fn low_heap(warp: bool) {
+        let dev = device(warp);
+        let ty = upload_heap_type(&dev);
+        let len = 174 << 20;
+        let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (1 << 30) as _, HighestEndingAddress: ((1usize << 32) - 1) as _, Alignment: LINE };
+        let mut p = [crate::address_requirements(&mut req)];
+        let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+        assert_ne!(hole, 0, "no {} MiB below 4 GiB", len >> 20);
+        release(hole);
+        let f = fence(len, hole, len);
+        let t = std::time::Instant::now();
+        let r = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        for x in f {
+            release(x);
+        }
+        let (_, res, at, _) = r.unwrap();
+        println!("heap type {ty:?}, {} MiB below 4 GiB: {ms:.0} ms, {}", len >> 20, if at == hole { format!("in the hole at {at:#x}") } else { format!("elsewhere ({at:#x}, hole {hole:#x})") });
+        println!("its GPU address {:#x}; a processor read {:.0} MB/s", unsafe { res.GetGPUVirtualAddress() }, crate::honest::read_rate(at, 16 << 10));
+        assert_eq!(at, hole, "the heap did not land at the chosen address below 4 GiB");
+    }
+
+    /// The "write-only commit, uncached" class lands on a GPU upload heap with a card home wherever
+    /// the adapter has GPU upload heaps (the card; WARP on current Windows), else PC memory.
+    fn uncached_commit(warp: bool) {
+        let dev = device(warp);
+        let gpu_upload = upload_heap_type(&dev) == D3D12_HEAP_TYPE_GPU_UPLOAD;
+        attach_device(&dev);
+        let va = crate::virtual_alloc(0, 1 << 20, 0x20401000, 0x283, 0x42404);
+        assert_ne!(va, 0);
+        unsafe { std::ptr::write_volatile(va as *mut u32, 0x1234) };
+        let on_card = commit_on_card_at(va);
+        let h = crate::home(va as u64).expect("a home");
+        println!("on card: {on_card}; home GPU address {:#x}, {} bytes contiguous", h.gpu, h.contiguous);
+        assert_eq!(on_card, gpu_upload, "on a GPU upload heap wherever the adapter has them");
+        assert_eq!(unsafe { std::ptr::read_volatile(va as *const u32) }, 0x1234);
+        assert_ne!(h.gpu, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_uncached_commit() {
+        uncached_commit(true)
+    }
+
+    /// `cargo test -p mem --release --offline card::probe::card_uncached_commit -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn card_uncached_commit() {
+        uncached_commit(false)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_low_heap() {
+        low_heap(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_low_heap() {
+        low_heap(false)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_small_heaps() {
+        small_heaps(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_small_heaps() {
+        small_heaps(false)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_hole_times() {
+        hole_times(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_hole_times() {
+        hole_times(false)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_heap_times() {
+        heap_times(true)
+    }
+
+    #[test]
+    #[ignore]
+    fn card_heap_times() {
+        heap_times(false)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp() {
+        run(true, true)
+    }
+
+    #[test]
+    #[ignore]
+    fn warp_device_late() {
+        run(true, false)
+    }
+
+    #[test]
+    #[ignore]
+    fn card() {
+        run(false, true)
+    }
+}

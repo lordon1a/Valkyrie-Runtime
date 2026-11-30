@@ -1,0 +1,9 @@
+{
+ "_not": "Oyun değişkeni adresleri. LEDGER.md'de bu dört değişken için adres kaydı yok (30.11 arama: load percent / player position / game clock / hang trap). K1-K5 sırasında bulundukça va ve source (X-...) doldurulur; tahminle doldurulmaz.",
+ "watch": [
+  {"name": "load_percent", "va": null, "kind": "u8", "source": "[DOĞRULANMADI]"},
+  {"name": "player_pos", "va": null, "kind": "f32x3", "source": "[DOĞRULANMADI]"},
+  {"name": "game_clock", "va": null, "kind": "u64", "source": "[DOĞRULANMADI]"},
+  {"name": "hang_trap_timer", "va": null, "kind": "u64", "source": "[DOĞRULANMADI] (site gfx_hang_trap: X-731)"}
+ ]
+}

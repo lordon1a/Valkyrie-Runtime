@@ -1,0 +1,471 @@
+//! The measuring instruments of PLAN 17.2: what the crates report, a line a second in the log,
+//! and a scorecard at exit (`logs_dir()\<run>.score.json` and `.md`).
+//!
+//! Fed by the crates: `present()` at each present the player sees (gfx), `card(ms, rt)` for
+//! each submission's card time from timestamp queries (gfx, rt), `ours(Layer)` as a guard
+//! around time spent inside our own functions, `wait_ours(ms)` for a wait we created (one
+//! the console would not have). Nothing is guessed: a row with no reports says so.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub enum Layer {
+    Gfx,
+    Mem,
+    Stream,
+    Rt,
+    Sys,
+    Shader,
+    Host,
+}
+const LAYERS: [&str; 7] = ["gfx", "mem", "stream", "rt", "sys", "shader", "host"];
+
+/// Our layer's time in nanoseconds, by layer, since the last present.
+static OURS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static OURS_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Waits inside our calls (`waiting`), nanoseconds since the last present: the paced wait.
+static PACED: AtomicU64 = AtomicU64::new(0);
+/// The frame interval the game asked to be paced to (microseconds; 0: none).
+static PACING_US: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's waits inside our calls so far (nanoseconds): taken out of `Ours`.
+    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Time inside our own functions, counted when the guard drops: our layer's working time,
+/// without the waits inside it (`waiting`).
+pub struct Ours(Layer, Instant, u64);
+pub fn ours(l: Layer) -> Ours {
+    Ours(l, Instant::now(), WAITED.get())
+}
+impl Drop for Ours {
+    fn drop(&mut self) {
+        let waited = WAITED.get() - self.2;
+        OURS[self.0 as usize].fetch_add((self.1.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
+    }
+}
+
+/// A wait inside one of our calls that the console's call makes too: the frame pacing, the
+/// frame-latency wait, the present's wait for the display and for the card. Not our working
+/// time; totalled as the frame's "paced wait".
+pub struct Waiting(Instant);
+pub fn waiting() -> Waiting {
+    Waiting(Instant::now())
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let ns = self.0.elapsed().as_nanos() as u64;
+        WAITED.set(WAITED.get() + ns);
+        PACED.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// The frame interval the game's frames are paced to (microseconds), for the headline.
+pub fn pacing(us: u32) {
+    PACING_US.store(us as u64, Ordering::Relaxed);
+}
+
+/// A wait we created (milliseconds): a frame with much of it is labelled *ours*.
+pub fn wait_ours(ms: f64) {
+    OURS_WAIT.fetch_add((ms * 1e6) as u64, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    ms: f64,
+    card: f64,
+    rt: f64,
+    ours: [f64; 7],
+    wait: f64,
+    paced: f64,
+    /// Work left out in this frame (the counts marked `left_out`).
+    left_out: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Label {
+    Card,
+    Processor,
+    Ours,
+}
+
+impl Frame {
+    /// PLAN 17.2: card-bound when the card worked most of the frame; ours when a wait we made
+    /// took a real share of it; else processor-bound.
+    fn label(&self) -> Label {
+        if self.wait > 0.1 * self.ms {
+            Label::Ours
+        } else if self.card >= 0.9 * self.ms {
+            Label::Card
+        } else {
+            Label::Processor
+        }
+    }
+}
+
+struct Meter {
+    start: Instant,
+    last: Option<Instant>,
+    card: f64,
+    rt: f64,
+    card_reports: u64,
+    frames: Vec<Frame>,
+    line_from: usize,
+    cpu0: f64,
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetProcessTimes(p: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn GetSystemTimePreciseAsFileTime(t: *mut u64);
+}
+
+/// Processor time of the whole process (every thread: the game's and ours), milliseconds.
+fn process_ms() -> f64 {
+    let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
+    (k + u) as f64 / 1e4
+}
+
+static METER: Mutex<Option<Meter>> = Mutex::new(None);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
+    METER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Presents so far (the frame number recorded input is played back by).
+pub fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
+/// Seconds since the process was created (the launch), from Windows' own clock.
+pub fn since_launch() -> f64 {
+    let (mut created, mut b, mut k, mut u, mut now) = (0, 0, 0, 0, 0);
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut b, &mut k, &mut u);
+        GetSystemTimePreciseAsFileTime(&mut now);
+    }
+    now.saturating_sub(created) as f64 / 1e7
+}
+
+/// A boot milestone, logged as `boot: <seconds since launch> s <what>`: the boot's timeline
+/// (each crate marks its own steps; host marks the game's entry and the first present).
+pub fn boot(what: &str) {
+    crate::log!("boot: {:.3} s {what}", since_launch());
+}
+
+/// Every counter that changed since the last such line, with its total: `totals: <s> s, present
+/// <n>: name=total; ...` every 5 s and at the first present, so each phase of a run can be read
+/// back (pipelines asked, bytes streamed, resources made) without a clock in the counters.
+pub(crate) fn totals() {
+    static LAST: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+    let now = crate::counters();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let changed: Vec<String> = now.iter().filter(|c| !last.contains(c)).map(|(n, v)| format!("{n}={v}")).collect();
+    if !changed.is_empty() {
+        crate::log!("totals: {:.1} s, present {}: {}", since_launch(), presents(), changed.join("; "));
+    }
+    *last = now;
+}
+
+/// One present the player sees.
+pub fn present() {
+    gozlem::frame::FRAMES.present();
+    if PRESENTS.load(Ordering::Relaxed) == 0 {
+        boot("first present returned (our Present to Windows)");
+        totals();
+    }
+    let now = Instant::now();
+    {
+        let mut g = meter();
+        let Some(m) = g.as_mut() else { return };
+        frame(m, now);
+    }
+    crate::stills::after_present(PRESENTS.fetch_add(1, Ordering::Relaxed) + 1);
+}
+
+/// Named counts: (name, total, this second's, left out).
+static COUNTS: Mutex<Vec<(&'static str, u64, u64, bool)>> = Mutex::new(Vec::new());
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// A named count for this frame (`n` more of `name`): totalled on the per-second line and in
+/// the scorecard. `left_out` marks work the console does that this frame did not (a draw or
+/// dispatch skipped): any of it fails the completeness row (PLAN 17.1).
+pub fn count(name: &'static str, n: u64, left_out: bool) {
+    if n == 0 {
+        return;
+    }
+    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    match c.iter_mut().find(|x| x.0 == name) {
+        Some(x) => {
+            x.1 += n;
+            x.2 += n;
+        }
+        None => c.push((name, n, n, left_out)),
+    }
+    if left_out {
+        LEFT_OUT.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Named levels: (name, latest, maximum).
+static GAUGES: Mutex<Vec<(&'static str, f64, f64)>> = Mutex::new(Vec::new());
+
+/// The latest value of a named level (megabytes of card memory in use, a budget): shown on
+/// the per-second line; the scorecard keeps the last value and the maximum.
+pub fn gauge(name: &'static str, value: f64) {
+    let mut g = GAUGES.lock().unwrap_or_else(|e| e.into_inner());
+    match g.iter_mut().find(|x| x.0 == name) {
+        Some(x) => {
+            x.1 = value;
+            x.2 = x.2.max(value);
+        }
+        None => g.push((name, value, value)),
+    }
+}
+
+fn frame(m: &mut Meter, now: Instant) {
+    let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
+    let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), paced: take(&PACED), left_out: LEFT_OUT.swap(0, Ordering::Relaxed), ..Default::default() };
+    for (i, o) in OURS.iter().enumerate() {
+        f.ours[i] = take(o);
+    }
+    m.card = 0.0;
+    m.rt = 0.0;
+    if let Some(last) = m.last.replace(now) {
+        f.ms = (now - last).as_secs_f64() * 1e3;
+        m.frames.push(f);
+    }
+}
+
+/// The card's time on one submission (milliseconds, from timestamp queries); `rt` for
+/// ray-tracing submissions, which are also totalled apart.
+pub fn card(ms: f64, rt: bool) {
+    let mut g = meter();
+    let Some(m) = g.as_mut() else { return };
+    m.card += ms;
+    m.card_reports += 1;
+    if rt {
+        m.rt += ms;
+    }
+}
+
+fn pct(v: &mut Vec<f64>, p: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[((v.len() - 1) as f64 * p).round() as usize]
+}
+
+/// PLAN 17.3: a scene counts only if it settled: the frame-time medians of its first and
+/// second halves agree within 5 %. (first, second, settled)
+fn settled(fs: &[Frame]) -> (f64, f64, bool) {
+    let half = |s: &[Frame]| pct(&mut s.iter().map(|f| f.ms).collect(), 0.5);
+    let (a, b) = (half(&fs[..fs.len() / 2]), half(&fs[fs.len() / 2..]));
+    (a, b, a.is_finite() && b.is_finite() && (a - b).abs() <= 0.05 * a.min(b))
+}
+
+fn summary(fs: &[Frame]) -> String {
+    let mut ms: Vec<f64> = fs.iter().map(|f| f.ms).collect();
+    let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
+    let worst = ms.iter().cloned().fold(f64::NAN, f64::max);
+    let ours: Vec<String> = (0..7).filter_map(|i| {
+        let t: f64 = fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64;
+        (t > 0.0).then(|| format!("{} {t:.2}", LAYERS[i]))
+    }).collect();
+    let n = |l| fs.iter().filter(|f| f.label() == l).count();
+    let paced = fs.iter().map(|f| f.paced).sum::<f64>() / fs.len().max(1) as f64;
+    format!("{} frames, frame ms median {:.1} worst {:.1}, card ms median {:.1}, ours ms/frame [{}] working, paced wait ms/frame {paced:.2}, labels card {} processor {} ours {}",
+        fs.len(), pct(&mut ms, 0.5), worst, pct(&mut card, 0.5), ours.join(", "), n(Label::Card), n(Label::Processor), n(Label::Ours))
+}
+
+/// The overlay's first line, in plain words: a frame's time as the game's own, our layer's
+/// working time on the game's threads, and the waits inside our calls that pace it (the
+/// console's own pacing, the frame-latency and display waits); then the card's time and the
+/// display's (call to screen), which run beside it. The game's part is what is left: frame
+/// less ours less the paced wait. Medians and means of the second's frames.
+fn headline(fs: &[Frame], display: Option<f64>) -> String {
+    let per = |f: &dyn Fn(&Frame) -> f64| fs.iter().map(f).sum::<f64>() / fs.len().max(1) as f64;
+    let frame = pct(&mut fs.iter().map(|f| f.ms).collect(), 0.5);
+    let ours = per(&|f| f.ours.iter().sum());
+    let paced = per(&|f| f.paced);
+    let card = pct(&mut fs.iter().map(|f| f.card).collect(), 0.5);
+    let display = display.map_or(String::new(), |d| format!(", display {d:.1}"));
+    let us = PACING_US.load(Ordering::Relaxed);
+    let pacing = if us > 0 { format!(" ({:.0} fps pacing)", 1e6 / us as f64) } else { String::new() };
+    format!("frame {frame:.1} ms = game {:.1} + ours {ours:.1} + paced wait {paced:.1}; card {card:.1}{display}{pacing}", (frame - ours - paced).max(0.0))
+}
+
+/// Start the instruments: a line a second in the log once presents begin.
+pub(crate) fn start() {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::overlay::start();
+    *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0, cpu0: process_ms() });
+    std::thread::spawn(|| {
+        let mut sec = 0u64;
+        let mut cpu = process_ms();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            sec += 1;
+            // A run ended by hand: a file `quit-now` in the logs folder ends it as a stop does, with
+            // the counters, the call list and every crate's files written (a forced kill writes none).
+            let quit = crate::paths::logs_dir().join("quit-now");
+            if quit.exists() && std::fs::remove_file(&quit).is_ok() {
+                crate::set_exit_reason(&format!("elle (quit-now), saniye {sec}"));
+                crate::log!("host: quit-now: the run ends by request at second {sec}");
+                crate::stop_counts();
+                crate::exit(0);
+            }
+            let line = {
+                let mut g = meter();
+                let Some(m) = g.as_mut() else { return };
+                let new = &m.frames[m.line_from..];
+                let now = process_ms();
+                let counts: Vec<String> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|x| x.2 > 0).map(|x| format!("{} {}", x.0, std::mem::take(&mut x.2))).collect();
+                let counts = if counts.is_empty() { String::new() } else { format!(", counts [{}]", counts.join(", ")) };
+                let sleeps = crate::timer::line();
+                let gauges: Vec<String> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| format!("{} {:.0}", x.0, x.1)).collect();
+                let sleeps = if gauges.is_empty() { sleeps } else { format!("{sleeps}, gauges [{}]", gauges.join(", ")) };
+                let l = (!new.is_empty()).then(|| {
+                    let (frames, display) = crate::frames::line();
+                    (headline(new, display), format!("{}{frames}, process processor ms/s {:.0}{counts}{sleeps}", summary(new), now - cpu))
+                });
+                cpu = now;
+                m.line_from = m.frames.len();
+                l
+            };
+            if sec % 5 == 0 {
+                totals();
+            }
+            if let Some((head, l)) = line {
+                crate::log!("sec {sec}: {l}, in words: {head}");
+                crate::overlay::show(&format!("{head}\r\nsec {sec}: {l}"));
+            }
+        }
+    });
+}
+
+/// Write the scorecard: `<run>.score.json` and `.md` in the logs folder. Once.
+pub(crate) fn scorecard() {
+    static WRITTEN: AtomicBool = AtomicBool::new(false);
+    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    crate::stills::finish();
+    let (fs, card_reports, secs, cpu) = match meter().as_ref() {
+        Some(m) => (m.frames.clone(), m.card_reports, m.start.elapsed().as_secs_f64(), process_ms() - m.cpu0),
+        None => return,
+    };
+    if WRITTEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut ms: Vec<f64> = fs.iter().map(|f| f.ms).collect();
+    let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
+    let mut rt: Vec<f64> = fs.iter().map(|f| f.rt).collect();
+    let (median, p99, worst) = (pct(&mut ms, 0.5), pct(&mut ms, 0.99), ms.iter().cloned().fold(f64::NAN, f64::max));
+    let paced = fs.iter().filter(|f| (f.ms - 33.333).abs() <= 2.0).count() as f64 / fs.len().max(1) as f64;
+    let within40 = fs.iter().filter(|f| f.ms <= 40.0).count() as f64 / fs.len().max(1) as f64;
+    let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
+    let ours: Vec<(String, f64)> = (0..7).map(|i| (LAYERS[i].to_string(), fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64)).collect();
+    let (first, second, settled) = settled(&fs);
+    let named: Vec<(&'static str, u64, bool)> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| (x.0, x.1, x.3)).collect();
+    let left_frames = fs.iter().filter(|f| f.left_out > 0).count();
+    let left_total: u64 = named.iter().filter(|x| x.2).map(|x| x.1).sum();
+    let sl = crate::timer::totals();
+    let gauges: Vec<(&'static str, f64, f64)> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let counts = crate::counters();
+    let (frames_md, frames_json) = crate::frames::score();
+    let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let json = format!(
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
+        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(), num(median), num(p99), num(worst), num(first), num(second), settled, num(within40), num(paced), card_reports,
+        num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
+        ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
+        num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
+        sl.0, sl.1, sl.2, sl.3,
+        left_total, left_frames, left_total == 0,
+        named.iter().map(|(k, v, _)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "),
+        gauges.iter().map(|(k, v, m)| format!("\"{}\": {{ \"last\": {}, \"max\": {} }}", esc(k), num(*v), num(*m))).collect::<Vec<_>>().join(", "),
+        frames_json,
+        counts.iter().map(|(k, v)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "));
+    let md = format!(
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
+        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst), frames_md,
+        if settled { "yes" } else { "no" }, num(first), num(second), num(within40), num(paced),
+        num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
+        ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
+        num(cpu / secs.max(1e-9)),
+        num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
+        if left_total == 0 { "yes" } else { "no" }, left_total, left_frames,
+        sl.0, sl.1, sl.2, sl.3,
+        named.iter().map(|(k, v, lo)| format!("- {v} {k}{}", if *lo { " (left out)" } else { "" })).collect::<Vec<_>>().join("\n"),
+        gauges.iter().map(|(k, v, m)| format!("- {k}: {} ({})", num(*v), num(*m))).collect::<Vec<_>>().join("\n"),
+        counts.iter().map(|(k, v)| format!("- {v} {k}")).collect::<Vec<_>>().join("\n"));
+    let md = if crate::listen::on() {
+        let (j, r, u) = crate::listen::totals();
+        md.replacen("
+
+## Named counts", &format!("
+| Listened calls judged / rejected / unjudged | {j} / {r} / {u} |
+
+## Named counts"), 1)
+    } else {
+        md
+    };
+    let dir = crate::paths::logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut ft = dir.join(&run);
+    ft.as_mut_os_string().push(".frames.tsv");
+    crate::frames::write(&ft);
+    for (ext, text) in [("score.json", json), ("score.md", md)] {
+        let mut p = dir.join(&run);
+        p.as_mut_os_string().push(".");
+        p.as_mut_os_string().push(ext);
+        if let Err(e) = std::fs::write(&p, text) {
+            crate::log!("host: scorecard {}: {e}", p.display());
+        }
+    }
+    crate::log!("host: scorecard written ({} frames)", fs.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_labelled_by_who_limited_them() {
+        let f = |ms, card, wait| Frame { ms, card, wait, ..Default::default() };
+        assert!(f(33.0, 32.0, 0.0).label() == Label::Card);
+        assert!(f(33.0, 10.0, 0.0).label() == Label::Processor);
+        assert!(f(33.0, 32.0, 8.0).label() == Label::Ours, "a wait of ours outranks the card");
+        let mut v = vec![3.0, 1.0, 2.0];
+        assert_eq!(pct(&mut v, 0.5), 2.0);
+        let run = |a: f64, b: f64| [f(a, 0.0, 0.0); 4].into_iter().chain([f(b, 0.0, 0.0); 4]).collect::<Vec<_>>();
+        assert!(settled(&run(33.0, 34.0)).2 && !settled(&run(33.0, 36.0)).2 && !settled(&[]).2);
+    }
+
+    #[test]
+    fn a_wait_inside_our_call_is_paced_not_ours() {
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        take(&OURS[Layer::Shader as usize]);
+        take(&PACED);
+        {
+            let _o = ours(Layer::Shader);
+            let _w = waiting();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let (o, p) = (take(&OURS[Layer::Shader as usize]), take(&PACED));
+        assert!(o < 5.0 && p >= 30.0, "ours {o} ms, paced {p} ms");
+        let f = Frame { ms: 33.3, card: 0.4, ours: [0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], paced: 0.8, ..Default::default() };
+        assert_eq!(headline(&[f], Some(5.1)), "frame 33.3 ms = game 31.9 + ours 0.6 + paced wait 0.8; card 0.4, display 5.1");
+    }
+}

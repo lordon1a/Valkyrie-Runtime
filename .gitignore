@@ -1,0 +1,4 @@
+/target/
+/kosular/
+*.pdb
+__pycache__/

@@ -1,0 +1,23 @@
+[package]
+name = "app"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "yeni-runtime"
+path = "src/main.rs"
+
+[[bin]]
+name = "victory-prebuild"
+path = "src/prebuild.rs"
+
+[dependencies]
+gozlem.workspace = true
+host.workspace = true
+sys.workspace = true
+mem.workspace = true
+gfx.workspace = true
+shader.workspace = true
+rt.workspace = true
+stream.workspace = true

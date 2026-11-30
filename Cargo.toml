@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+# gozlem: bizim gözlem katmanımız (K0).
+# Geri kalanı "eski yol": Native-Runtime orch d0d9f15'ten alınmış taban. Her katman sonraki kapılarda
+# düğmeli olarak bizim tasarımımızla değiştirilir (rota §1 kural 3); eski yol yedekte kalır.
+members = [
+    "crates/gozlem",
+    "crates/host", "crates/sys", "crates/mem", "crates/gfx", "crates/shader", "crates/rt", "crates/stream",
+    "crates/app", "crates/xlate",
+]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+] }
+windows = "0.62.2"
+gozlem = { path = "crates/gozlem" }
+host = { path = "crates/host" }
+sys = { path = "crates/sys" }
+mem = { path = "crates/mem" }
+gfx = { path = "crates/gfx" }
+shader = { path = "crates/shader" }
+rt = { path = "crates/rt" }
+stream = { path = "crates/stream" }
+
+# Hız + kontroller + semboller (eski tabandaki ayar).
+[profile.diag]
+inherits = "release"
+debug = true
+debug-assertions = true
+overflow-checks = true

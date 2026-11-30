@@ -1,0 +1,11 @@
+[package]
+name = "gozlem"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Gözlem iskeleti: import sayaçları, kare bölünmesi, oyun değişkeni okuyucu, koşu raporu"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true

@@ -1,0 +1,421 @@
+//! Views made once, as a PC renderer makes them: each distinct (kind, resource, description) is
+//! created once into a processor-only heap of ours and copied to wherever the game writes it
+//! after that. A copy costs a small fraction of a create (the load probe: 0.04 us against
+//! 1.8 us on the software renderer). `VICTORY_VIEW_CACHE=0` makes every view directly instead.
+//!
+//! An entry holds a reference on its resources, so their addresses cannot be reused under it.
+//! Every 64 presents the entries whose resources only the cache still holds, and those not used
+//! in the last 64 presents (views of per-frame data at addresses that do not come back), are
+//! let go and their slots reused: the cache holds about 64 presents' distinct views at most.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::Mutex;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+const CHUNK: u32 = 1 << 16;
+
+static HITS: host::Counter = host::Counter::new("gfx: views copied from the view cache (made before)");
+static MADE: host::Counter = host::Counter::new("gfx: views made into the view cache (first of their kind)");
+static FREED: host::Counter = host::Counter::new("gfx: view cache entries let go (resources released, or unused for 64 presents)");
+
+/// (kind: 0 SRV, 1 UAV, 2 CBV; resource; counter; the description's bytes, 0 for none).
+type Key = (u8, usize, usize, [u64; 5]);
+
+struct Entry {
+    slot: u32,
+    /// The present it was last used at.
+    used: u64,
+    _res: Option<ID3D12Resource>,
+    _counter: Option<ID3D12Resource>,
+}
+
+#[derive(Default)]
+struct Cache {
+    map: HashMap<Key, Entry>,
+    heaps: Vec<(ID3D12DescriptorHeap, usize)>,
+    next: u32,
+    free: Vec<u32>,
+    incr: usize,
+}
+
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VIEW_CACHE").as_deref() != Ok("0"))
+}
+
+fn words<T>(d: Option<&T>) -> [u64; 5] {
+    let mut w = [0u64; 5];
+    if let Some(d) = d {
+        let n = std::mem::size_of::<T>().min(40);
+        unsafe { std::ptr::copy_nonoverlapping(d as *const T as *const u8, w.as_mut_ptr() as *mut u8, n) };
+    }
+    w
+}
+
+fn owned(p: *mut c_void) -> Option<ID3D12Resource> {
+    unsafe { ID3D12Resource::from_raw_borrowed(&p) }.cloned()
+}
+
+/// The view at `key` copied to `dest`, made with `make` into the cache the first time.
+fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, dest: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
+    if !on() {
+        return make(dest);
+    }
+    // ponytail: one lock for every thread; shard by key if the probe shows it contended.
+    let mut g = CACHE.lock().unwrap();
+    let c = g.get_or_insert_with(|| Cache { incr: unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize, ..Default::default() });
+    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    let slot = match c.map.get_mut(&key) {
+        Some(e) => {
+            HITS.hit();
+            e.used = now;
+            e.slot
+        }
+        None => {
+            let slot = match c.free.pop() {
+                Some(s) => s,
+                None => {
+                    let s = c.next;
+                    if s / CHUNK == c.heaps.len() as u32 {
+                        let h: ID3D12DescriptorHeap = match unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: CHUNK, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) } {
+                            Ok(h) => {
+                                mem::ledger::descriptors("gfx: view cache heaps", &h);
+                                h
+                            }
+                            Err(e) => {
+                                host::log!("gfx: a view cache heap failed: {e}");
+                                drop(g);
+                                return make(dest);
+                            }
+                        };
+                        let start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                        c.heaps.push((h, start));
+                    }
+                    c.next += 1;
+                    s
+                }
+            };
+            make(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr });
+            MADE.hit();
+            c.map.insert(key, Entry { slot, used: now, _res: owned(res), _counter: owned(counter) });
+            slot
+        }
+    };
+    let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr };
+    unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+}
+
+static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views in a format of another family than their texture (made null: the texture at the address is not the one the view describes)");
+
+/// Whether a view in format `f` can be made on texture `res`: its own format, none, or one of the
+/// formats the texture was made castable to. A BC1 view of a BC7 texture is the game's new
+/// texture at an address that still holds the old one (gate4y: error 28, then device removal).
+pub(crate) fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    let Some(d) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }).map(|r| unsafe { r.GetDesc() }) else { return true };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || f.0 == 0 || f == d.Format {
+        return true;
+    }
+    let depth = d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+    // lane H: the two-plane depth formats take no cast list; their planes' own formats are one
+    // family (D32S8 19-22, D24S8 44-47: the game's depth and stencil reads of its 1440p targets).
+    let ok = crate::castable_formats(d.Format, depth).contains(&f) || crate::planar(d.Format) && crate::planar(f) && (d.Format.0 <= 22) == (f.0 <= 22);
+    if !ok && OTHER_FAMILY.hit() <= 4 {
+        host::log!("gfx: a view in format {} on a texture of format {} ({}x{}, {} levels): made null", f.0, d.Format.0, d.Width, d.Height, d.MipLevels);
+    }
+    ok
+}
+
+/// Whether real resource `res` is a texture with a single plane, or no resource at all (a null
+/// view has one plane: the game's stencil-plane view of a texture gfx answers null).
+fn one_plane(res: *mut c_void) -> bool {
+    unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }).is_none_or(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !crate::planar(d.Format))
+}
+
+static NO_FORMAT: host::Counter = host::Counter::new("gfx: texture views with no format, given the texture's");
+static OUT_OF_CLASS: host::Counter = host::Counter::new("gfx: texture views in a format outside the texture's cast class (counted: the PC may refuse them)");
+static DENIED: host::Counter = host::Counter::new("gfx: shader-resource views of a texture made to deny them (null)");
+
+/// A texture view's format as the PC takes it: none is the texture's own; a depth format read by
+/// a shader is its colour reading (R32_FLOAT, R16_UNORM, the depth plane of the two-plane ones);
+/// an sRGB one written by a shader is its linear twin (the PC writes no sRGB views). A format
+/// outside the texture's cast class is counted and named.
+fn texture_view_format(res: *mut c_void, f: DXGI_FORMAT, srv: bool) -> DXGI_FORMAT {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }).map(|r| unsafe { r.GetDesc() }).filter(|r| r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) else { return f };
+    let f = match f.0 {
+        0 => {
+            NO_FORMAT.hit();
+            r.Format
+        }
+        40 if srv => DXGI_FORMAT(41),
+        55 if srv => DXGI_FORMAT(56),
+        20 if srv => DXGI_FORMAT(21),
+        45 if srv => DXGI_FORMAT(46),
+        29 if !srv => DXGI_FORMAT(28),
+        91 if !srv => DXGI_FORMAT(87),
+        93 if !srv => DXGI_FORMAT(88),
+        _ => f,
+    };
+    if f != r.Format && !crate::textures::castable_formats(r.Format, r.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0).contains(&f) && OUT_OF_CLASS.hit() <= 16 {
+        host::log!("gfx: a {} view in format {} of a texture in format {}", if srv { "shader-resource" } else { "unordered-access" }, f.0, r.Format.0);
+    }
+    f
+}
+
+/// A shader-resource view (None: the resource's default view).
+pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // A texture made to deny shader reads (the console's hint) takes no view: a null one.
+    let denied = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0);
+    if denied {
+        DENIED.hit();
+    }
+    // lane H: shader reads of a depth texture with a twin (they read the depth side).
+    if crate::twin::ANY.load(std::sync::atomic::Ordering::Relaxed) && crate::twin::of(res as usize).is_some() && crate::twin::READS.hit() <= 8 {
+        let r = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+        host::log!("gfx: a shader-resource view in format {} on a depth texture with a twin ({:?})", d.map_or(0, |d| d.Format.0), r.map(|r| (r.Width, r.Height, r.DepthOrArraySize, r.Format.0)));
+    }
+    let d = d.map(|d| {
+        let f = crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view"));
+        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, true) }, ..*d };
+        // A second plane asked of a texture with one (the console's stencil views: error 344).
+        if one_plane(res) {
+            unsafe {
+                if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+                    d.Anonymous.Texture2D.PlaneSlice = 0;
+                } else if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                    d.Anonymous.Texture2DArray.PlaneSlice = 0;
+                }
+            }
+        }
+        if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+            let b = unsafe { &mut d.Anonymous.Buffer };
+            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
+            // A raw view must start on a 16-byte line on the PC (error 31, then the device is
+            // removed: gate5n, 9 views 8 bytes off). Started at the line below, counted: the
+            // shader reads up to 12 bytes early there until the remainder reaches it (lane C).
+            if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 && b.FirstElement % 4 != 0 {
+                OFF_LINE.hit();
+                b.FirstElement &= !3;
+            }
+            fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
+        }
+        d
+    });
+    if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "a shader-resource view");
+    }
+    let d = d.as_ref();
+    let res = if denied && d.is_some() { std::ptr::null_mut() } else { res };
+    let key = (0, res as usize, 0, words(d));
+    view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
+        MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
+        let null = d.filter(|d| !fits(res, d.ViewDimension.0) || !format_fits(res, d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_srv);
+        let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
+        (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
+        MAKING.set(None);
+    });
+}
+
+thread_local! {
+    /// The view this thread is making (real resource, kind, description words): named when the
+    /// debug layer refuses it.
+    static MAKING: std::cell::Cell<Option<(usize, &'static str, [u64; 5])>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the debug layer's error was about, when this thread is making a view: the view's
+/// description words and its resource's description.
+pub(crate) fn making() -> Option<String> {
+    let (res, what, w) = MAKING.get()?;
+    let r = unsafe { ID3D12Resource::from_raw_borrowed(&(res as *mut c_void)) }.map(|r| {
+        let d = unsafe { r.GetDesc() };
+        format!("dim {} {}x{}x{} levels {} format {} flags {:#x} layout {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, d.Layout.0)
+    });
+    Some(format!("{what}: description words {w:x?} (format, dimension, mapping, then the dimension's fields) on resource {res:#x}: {}", r.unwrap_or_else(|| "none".into())))
+}
+
+/// The console takes a buffer view of no elements; the PC removes the device for one (gate5i:
+/// error 345 on a structured view of 0 elements).
+static OFF_LINE: host::Counter = host::Counter::new("gfx: raw buffer views off the 16-byte line started at the line below (the PC refuses them)");
+static EMPTY: host::Counter = host::Counter::new("gfx: buffer views of 0 elements (null views: the PC refuses them)");
+
+/// The console reads 0 past a buffer view's end; the PC refuses a view that runs past its
+/// buffer (gate5g: error 31, then the device removed). The element count is cut to what the
+/// buffer holds: none when the view starts past its end (then a null view, below).
+pub(crate) static PAST_END: host::Counter = host::Counter::new("gfx: buffer views running past their buffer's end (cut to it: the PC refuses them)");
+
+fn fit_buffer(res: *mut c_void, first: u64, n: &mut u32, elem: u64) {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return };
+    let d = unsafe { r.GetDesc() };
+    if elem == 0 || d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return;
+    }
+    let have = (d.Width / elem).saturating_sub(first);
+    if *n as u64 > have {
+        PAST_END.hit();
+        *n = have as u32;
+    }
+}
+
+/// A misfit view's null form. A structured buffer view (a stride, no format) becomes a typed one:
+/// the PC refuses a format beside a stride (errors 28 and 342, then the device is removed).
+fn null_srv(d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut n = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: null_format(d.Format), ..*d };
+    if n.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+        n.Anonymous.Buffer.StructureByteStride = 0;
+    }
+    n
+}
+fn null_uav(d: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mut n = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: null_format(d.Format), ..*d };
+    if n.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+        n.Anonymous.Buffer.StructureByteStride = 0;
+        n.Anonymous.Buffer.CounterOffsetInBytes = 0;
+    }
+    n
+}
+/// A null view needs a format: the view's own, or RGBA8 for none.
+fn null_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    if f.0 == 0 { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM } else { f }
+}
+
+static MISFITS: host::Counter = host::Counter::new("gfx: views whose dimension does not fit the resource handed to the driver (made null)");
+
+/// Whether a view of dimension `view` (SRV and UAV numbering agree up to 8: 1 buffer, 2-3 1D,
+/// 4-7 2D, 8 3D; SRV 9-10 cube) fits the real resource `res` the driver gets. Checked here, where
+/// every view is made, because the resource can be another than the game's (a stream-made
+/// texture, a split resource's part): a misfit is logged once per shape and made null.
+fn fits(res: *mut c_void, view: i32) -> bool {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return true };
+    let d = unsafe { r.GetDesc() };
+    let ok = match view {
+        1 => d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER,
+        2 | 3 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        4..=7 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        8 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        9 | 10 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize >= 6,
+        _ => false,
+    };
+    if !ok {
+        MISFITS.hit();
+        static SEEN: Mutex<Vec<(i32, i32, u16)>> = Mutex::new(Vec::new());
+        let shape = (view, d.Dimension.0, d.DepthOrArraySize);
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&shape) {
+            seen.push(shape);
+            host::log!("gfx: a view of dimension {view} on a resource of dimension {} ({}x{}x{} format {} flags {:#x}) made null; {}; from {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, making().unwrap_or_default(), host::callers(6));
+        }
+    }
+    ok
+}
+
+/// A render-target (`depth` false) or depth-stencil view of dimension `view` fits `res`: the
+/// resource lets the view kind and has the dimension the view names. A void call that fails
+/// validation removes the device, so a misfit is logged once per shape and made null instead.
+pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
+    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return true };
+    let d = unsafe { r.GetDesc() };
+    let flag = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
+    let dim = match (depth, view) {
+        (false, 1) => D3D12_RESOURCE_DIMENSION_BUFFER,
+        (false, 2 | 3) | (true, 1 | 2) => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        (false, 4..=7) | (true, 3..=6) => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        (false, 8) => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        _ => D3D12_RESOURCE_DIMENSION_UNKNOWN,
+    };
+    let ok = d.Flags.0 & flag.0 != 0 && (view == 0 || d.Dimension == dim);
+    if !ok {
+        MISFITS.hit();
+        static SEEN: Mutex<Vec<(bool, i32, i32, i32)>> = Mutex::new(Vec::new());
+        let shape = (depth, view, d.Dimension.0, d.Flags.0);
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&shape) {
+            seen.push(shape);
+            host::log!("gfx: a {} view of dimension {view} on a resource of dimension {} ({}x{}x{} format {} flags {:#x}) made null; from {}", if depth { "depth-stencil" } else { "render-target" }, d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, host::callers(6));
+        }
+    }
+    ok
+}
+
+/// An unordered-access view (None: the resource's default view).
+pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let d = d.map(|d| {
+        let f = crate::packed_view(res, crate::pcrange::format(d.Format, "an unordered-access view"));
+        let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, false) }, ..*d };
+        if one_plane(res) {
+            unsafe {
+                if d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D {
+                    d.Anonymous.Texture2D.PlaneSlice = 0;
+                } else if d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY {
+                    d.Anonymous.Texture2DArray.PlaneSlice = 0;
+                }
+            }
+        }
+        if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+            let b = unsafe { &mut d.Anonymous.Buffer };
+            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
+            fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
+        }
+        d
+    });
+    if let Some(v) = d.filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "an unordered-access view");
+    }
+    let d = d.as_ref();
+    let key = (1, res as usize, counter as usize, words(d));
+    view(dev, key, res, counter, dest, |at| unsafe {
+        MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
+        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0)) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_uav);
+        let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
+        (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
+        MAKING.set(None);
+    });
+}
+
+/// A constant-buffer view of `bytes` (rounded up to 256) at card address `gpu` in `res`.
+pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let d = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: bytes.max(1).next_multiple_of(256) };
+    let key = (2, res as usize, 0, [gpu, d.SizeInBytes as u64, 0, 0, 0]);
+    // A constant-buffer view off the 256-byte line or over 64 KiB fails validation, and a void
+    // call that fails removes the device: made null instead, counted and logged once.
+    let d = if gpu % 256 != 0 || d.SizeInBytes > 65536 {
+        MISFITS.hit();
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| host::log!("gfx: a constant-buffer view at {gpu:#x} of {} bytes (off the 256-byte line or over 64 KiB) made null; from {}", d.SizeInBytes, host::callers(6)));
+        D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+    } else {
+        d
+    };
+    view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
+}
+
+/// At presents: every 64th, let go of the entries whose resources only the cache still holds.
+pub(crate) fn frame_done() {
+    let now = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if now % 64 != 0 {
+        return;
+    }
+    let mut g = CACHE.lock().unwrap();
+    let Some(c) = g.as_mut() else { return };
+    let refs = |r: &Option<ID3D12Resource>| {
+        r.as_ref().map_or(2, |r| unsafe {
+            let v = Interface::vtable(r);
+            (v.base__.base__.base__.base__.AddRef)(r.as_raw());
+            (v.base__.base__.base__.base__.Release)(r.as_raw())
+        })
+    };
+    let mut gone = Vec::new();
+    c.map.retain(|_, e| {
+        let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
+        if !keep {
+            gone.push(e.slot);
+        }
+        keep
+    });
+    FREED.add(gone.len() as u64);
+    c.free.extend(gone);
+}

@@ -1,0 +1,279 @@
+//! The loader's budget word kept live against the card's real budget (PLAN section 5, last bullet).
+//!
+//! One word is both the streaming pool's size and the loader's byte limit, written once by the
+//! game at start (exe: X-30) and compared by the loader with its running total plus each load
+//! (exe: X-143, X-245); its address and the total's are in `sites\mem.sites.txt`. Never below
+//! the loader's running total (exe: X-246). The pool keeps its full
+//! size (it is PC memory); what is limited is the word: system pages held plus the graphics bytes
+//! the card can really hold, where those are the card's budget less everything on the card that
+//! is not streamed graphics. The word is only lowered or restored, never raised above the
+//! game's own value. `stream` reports its counts with `set_streamed`. A thread re-reads the
+//! budget when Windows says it changed, and logs the word beside the budget every minute.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Once;
+use windows::Win32::Foundation::{HANDLE, LUID};
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+static SYSTEM: AtomicU64 = AtomicU64::new(0);
+static GRAPHICS_ON_CARD: AtomicU64 = AtomicU64::new(0);
+static WORD: AtomicUsize = AtomicUsize::new(0);
+static STARTED: Once = Once::new();
+
+static LOWERED: host::Counter = host::Counter::new("mem: loader budget word lowered below the game's value");
+static RESTORED: host::Counter = host::Counter::new("mem: loader budget word restored to the game's value");
+static CHANGED_BY_GAME: host::Counter = host::Counter::new("mem: loader budget word changed by the game after start (mem stops writing it)");
+static FLOORED: host::Counter = host::Counter::new("mem: loader budget word held at the loader's running total (no further load fits: VICTORY_LOADER_WORD=follow only)");
+static BUDGET_EVENTS: host::Counter = host::Counter::new("mem: card budget changes from Windows");
+
+/// `stream` reports the streaming pool's system pages held and the bytes of its graphics pages
+/// now on the card.
+pub fn set_streamed(system_bytes: u64, graphics_on_card_bytes: u64) {
+    SYSTEM.store(system_bytes, Ordering::Relaxed);
+    GRAPHICS_ON_CARD.store(graphics_on_card_bytes, Ordering::Relaxed);
+}
+
+/// An address from the sites file, if it is there.
+pub(crate) fn site(name: &str) -> Option<usize> {
+    let text = std::fs::read_to_string(host::paths::sites_dir().join("mem.sites.txt")).ok()?;
+    let line = text.lines().find(|l| l.split_whitespace().next() == Some(name))?;
+    let a = line.split_whitespace().nth(1)?;
+    usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()
+}
+
+/// The word's value given the card's budget and use: never above the game's own value, and
+/// never below the loader's running total `held` (exe: X-246: below it, readers that subtract the
+/// total from the word go wrong).
+pub(crate) fn word_for(start: u64, held: u64, system: u64, budget: u64, usage: u64, graphics_on_card: u64) -> u64 {
+    let other = usage.saturating_sub(graphics_on_card);
+    start.min((system + budget.saturating_sub(other)).max(held))
+}
+
+/// The console keeps the game's word (6,236 MiB): over the card's budget, Windows pages. Following
+/// the budget (`VICTORY_LOADER_WORD=follow`) starved the loader when card memory outside mem's
+/// homes filled the budget (gate4s/t: the word at the loader's total, the load watchdog, X-695).
+fn follow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LOADER_WORD").as_deref() == Ok("follow"))
+}
+
+fn committed(va: usize) -> bool {
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe { VirtualQuery(Some(va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0 && m.State == MEM_COMMIT
+}
+
+/// Start the budget thread, once, when the device comes (from `attach_device`): the memory line
+/// each second, and the loader's word kept when the sites file gives its address.
+pub(crate) fn start(dev: &ID3D12Device) {
+    if cfg!(test) {
+        return; // mem's own tests: no game exe, and the word's address may hold a test's memory
+    }
+    let sites = site("loader_budget_word").zip(site("loader_total_word"));
+    if sites.is_none() {
+        host::stub!("mem: no loader budget word or total in sites\\mem.sites.txt (the word is left as the game wrote it)");
+    }
+    if let Some((at, _)) = sites {
+        WORD.store(at, Ordering::Relaxed);
+    }
+    let luid: LUID = unsafe { dev.GetAdapterLuid() };
+    STARTED.call_once(|| {
+        std::thread::Builder::new().name("mem budget".into()).spawn(move || run(sites, luid)).expect("the mem budget thread");
+    });
+}
+
+/// The loader's word as mem keeps it: (the game's value, the value last written).
+#[derive(Default)]
+struct Word {
+    start: u64,
+    last: u64,
+    stopped: bool,
+}
+
+impl Word {
+    /// Follow the card's budget; false once mem has stopped keeping it.
+    fn keep(&mut self, at: usize, total: usize, info: &DXGI_QUERY_VIDEO_MEMORY_INFO) -> bool {
+        if self.stopped {
+            return false;
+        }
+        if !committed(at) {
+            return true; // the exe is not mapped yet
+        }
+        let word = unsafe { &*(at as *const AtomicU64) };
+        let now = word.load(Ordering::Relaxed);
+        if self.start == 0 {
+            if now == 0 {
+                return true; // the game has not written it yet
+            }
+            (self.start, self.last) = (now, now);
+            host::log!("mem: loader budget word: the game's value {} MiB ({})", now >> 20, if follow() { "following the card's budget" } else { "kept, as the console does" });
+        }
+        if !follow() {
+            return true;
+        }
+        if now != self.last {
+            CHANGED_BY_GAME.hit();
+            host::log!("mem: loader budget word changed by the game to {} MiB; mem stops writing it", now >> 20);
+            self.stopped = true;
+            return false;
+        }
+        let (system, graphics) = (SYSTEM.load(Ordering::Relaxed), GRAPHICS_ON_CARD.load(Ordering::Relaxed));
+        let held = unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed);
+        let want = word_for(self.start, held, system, info.Budget, info.CurrentUsage, graphics);
+        if want == held && want < self.start {
+            FLOORED.hit();
+        }
+        if want != self.last {
+            word.store(want, Ordering::Relaxed);
+            if want < self.start { LOWERED.hit() } else { RESTORED.hit() };
+            self.last = want;
+        }
+        true
+    }
+}
+
+fn run(sites: Option<(usize, usize)>, luid: LUID) {
+    let adapter: IDXGIAdapter3 = match unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(luid)) } {
+        Ok(a) => a,
+        Err(e) => {
+            host::log!("mem: budget: the device's adapter is not found: {e}; no memory line, and the word is left as the game wrote it");
+            return;
+        }
+    };
+    let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    let _cookie = unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) };
+    let mut word = Word::default();
+    let mut minute: Option<std::time::Instant> = None;
+    loop {
+        // Wakes on a budget change, or every second for the line and stream's counts.
+        if unsafe { WaitForSingleObject(event, 1000) }.0 == 0 {
+            BUDGET_EVENTS.hit();
+        }
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
+            continue;
+        }
+        crate::residency::pressure(info.CurrentUsage, info.Budget);
+        let kept = sites.is_some_and(|(at, total)| word.keep(at, total, &info));
+        let held = sites.filter(|_| word.start != 0).map(|(_, total)| unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed));
+        let w = (kept || word.stopped).then_some((word.last, word.start, held.unwrap_or(0)));
+        let f = crate::figures();
+        let streamed = GRAPHICS_ON_CARD.load(Ordering::Relaxed);
+        let w = w.filter(|w| w.1 != 0);
+        for (name, v) in gauges(&f, streamed, &info, w) {
+            host::meter::gauge(name, v);
+        }
+        // The gauges reach the meter's line each second; the whole line goes to the log each minute.
+        if minute.is_none_or(|m| m.elapsed().as_secs() >= 60) {
+            minute = Some(std::time::Instant::now());
+            host::meter::gauge("mem: card heaps that read like PC memory MB", crate::honest::check() as f64);
+            host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
+            // The shared segment: system memory the card reaches (the opened PC memory, what Windows
+            // demotes over the local budget). A create fails for memory only when both are spent.
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared) }.is_ok() {
+                host::log!("mem: the card's shared segment {} of {} MB budget (local {} of {} MB)", shared.CurrentUsage >> 20, shared.Budget >> 20, info.CurrentUsage >> 20, info.Budget >> 20);
+                host::meter::gauge("mem: card shared segment in use MB", (shared.CurrentUsage >> 20) as f64);
+            }
+            // Over the budget: the largest committed resources, to set beside the console's sizes.
+            if info.CurrentUsage > info.Budget {
+                for (i, (owner, bytes, what)) in crate::ledger::largest(20).iter().enumerate() {
+                    host::log!("mem: largest card resource {}: {} MB, {owner}, {what}", i + 1, bytes >> 20);
+                }
+            }
+            let slow = crate::homes::slow_line();
+            if !slow.is_empty() {
+                host::log!("mem: card bound PC memory (slow form) so far: {slow}");
+            }
+        }
+    }
+}
+
+/// The line's figures as the meter's gauges (MB): the per-second line and the scorecard.
+fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEMORY_INFO, word: Option<(u64, u64, u64)>) -> Vec<(&'static str, f64)> {
+    let mb = |b: u64| (b >> 20) as f64;
+    let card2 = if f.pool.1 { f.pool.0 } else { 0 } + f.pieces + f.ring;
+    let mut g = vec![
+        ("mem: card in use MB", mb(info.CurrentUsage)),
+        ("mem: card budget MB", mb(info.Budget)),
+        ("mem: 1 static assets PC MB", mb(f.pc[0] as u64)),
+        ("mem: 1 static assets card copies MB", mb(streamed_on_card)),
+        ("mem: 2 per-frame PC MB", mb(f.pc[1] as u64)),
+        ("mem: 2 per-frame card MB", mb(card2 as u64)),
+        ("mem: 3 card results PC MB", mb(f.pc[2] as u64)),
+        ("mem: 4 processor-only PC MB", mb(f.pc[3] as u64)),
+        ("mem: pages shown nowhere MB", mb(f.pages_nowhere as u64)),
+        ("mem: card in none of mem's homes MB", mb(info.CurrentUsage.saturating_sub(streamed_on_card + card2 as u64))),
+        // What is in use beyond mem's homes and every owner's figure: the driver's own (the
+        // pipelines it holds, the runtime's), and anything made with no owner named.
+        ("mem: card in no owner's figure MB", mb(info.CurrentUsage.saturating_sub(card2 as u64 + crate::ledger::total()))),
+    ];
+    for (owner, bytes, _) in crate::ledger::owners() {
+        g.push((owner_gauge(owner), mb(bytes.max(0) as u64)));
+    }
+    if let Some((w, _, total)) = word {
+        g.push(("mem: loader word MB", mb(w)));
+        g.push(("mem: loader total MB", mb(total)));
+    }
+    g
+}
+
+/// The gauge name of an owner's card bytes (made once per owner).
+fn owner_gauge(owner: &'static str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut n = NAMES.lock().unwrap();
+    if let Some(&(_, g)) = n.iter().find(|x| x.0 == owner) {
+        return g;
+    }
+    let g: &'static str = Box::leak(format!("mem: card held by {owner} MB").into_boxed_str());
+    n.push((owner, g));
+    g
+}
+
+/// The memory line (plan 17.2, gate 4): MB by the four kinds, PC and card apart; card memory in
+/// use beside the budget; what is on the card in none of mem's homes; the loader's word.
+pub(crate) fn line(f: &crate::Figures, streamed_on_card: u64, system: u64, info: &DXGI_QUERY_VIDEO_MEMORY_INFO, word: Option<(u64, u64, u64)>) -> String {
+    let mb = |b: u64| b >> 20;
+    let pool_card = if f.pool.1 { f.pool.0 as u64 } else { 0 };
+    let kind2_card = pool_card + (f.pieces + f.ring) as u64;
+    let ours_on_card = streamed_on_card + kind2_card;
+    let word = match word {
+        Some((w, game, total)) => format!("loader word {} MB (game's {}, loader's total {})", mb(w), mb(game), mb(total)),
+        None => "loader word not kept".into(),
+    };
+    let owners: String = crate::ledger::owners().iter().filter(|o| o.1 > 0).map(|(o, b, n)| format!(", {o} {} MB in {n}", mb(*b as u64))).collect();
+    let unowned = mb(info.CurrentUsage.saturating_sub(kind2_card + crate::ledger::total()));
+    format!(
+        "mem line: 1 static assets PC {} MB, card copies {} MB (stream's system pages {} MB) | 2 per-frame PC {} MB, card {} MB (pool {} MB{}, pieces {} MB, ring {} MB) | 3 card results PC {} MB | 4 processor-only PC {} MB | pages shown nowhere {} MB | card {} of {} MB budget, {} MB of it in none of mem's homes (by owner{owners}; in no owner's figure {unowned} MB: the driver's pipelines and its own) | {word}",
+        mb(f.pc[0] as u64), mb(streamed_on_card), mb(system),
+        mb(f.pc[1] as u64), mb(kind2_card), mb(f.pool.0 as u64), if f.pool.1 || f.pool.0 == 0 { "" } else { " upload heaps in PC memory" }, mb(f.pieces as u64), mb(f.ring as u64),
+        mb(f.pc[2] as u64), mb(f.pc[3] as u64), mb(f.pages_nowhere as u64),
+        mb(info.CurrentUsage), mb(info.Budget), mb(info.CurrentUsage.saturating_sub(ours_on_card)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_for;
+    const M: u64 = 1 << 20;
+
+    #[test]
+    fn the_word_follows_the_card_and_never_passes_the_games_value() {
+    let _serial = crate::serial();
+        let start = 6236 * M;
+        // Plenty of card room: the game's own value.
+        assert_eq!(word_for(start, 0, 1000 * M, 9300 * M, 4000 * M, 0), start);
+        // 3,000 MiB used by others, 2,000 MiB of streamed graphics on the card, 500 MiB system pages:
+        // the card holds 9,300 - 3,000 = 6,300 MiB of graphics; word = 500 + 6,300, capped.
+        assert_eq!(word_for(start, 0, 500 * M, 9300 * M, 5000 * M, 2000 * M), start);
+        // A smaller budget (another program took card memory): lowered.
+        assert_eq!(word_for(start, 0, 500 * M, 6000 * M, 5000 * M, 2000 * M), 3500 * M);
+        // Over budget already: only the system pages remain.
+        assert_eq!(word_for(start, 0, 500 * M, 2000 * M, 5000 * M, 2000 * M), 500 * M);
+        // Never below what the loader already holds.
+        assert_eq!(word_for(start, 4000 * M, 500 * M, 6000 * M, 5000 * M, 2000 * M), 4000 * M);
+    }
+}

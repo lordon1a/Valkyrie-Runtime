@@ -1,0 +1,279 @@
+//! The streaming pool's two windows, as lane E's `stream` sees them: map and unmap events per
+//! window in tiles and pool page indices, built from mem's own map events.
+//!
+//! The windows are the pair the boot makes (a processor-only page window and a GPU window of
+//! the same size, made one after the other, exe: X-74); the pool is the one physical-page
+//! allocation with flags 0x380 (exe: X-76).
+
+use std::sync::{Mutex, RwLock};
+
+use crate::pages::PAGE;
+use crate::MapEvent;
+
+/// Flags of the streaming pool's physical-page allocation (exe: X-76).
+pub(crate) const POOL_PAGE_FLAGS: u64 = 0x380;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolWindows {
+    /// The processor window's base.
+    pub cpu: usize,
+    /// The GPU window's base (the game's GPU addresses of the pool's resources).
+    pub gpu: usize,
+    /// Each window's size.
+    pub window: usize,
+    /// The pool's section (`mem::section`).
+    pub section: usize,
+    /// The pool's pages.
+    pub pages: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolView {
+    Cpu,
+    Gpu,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolEvent {
+    /// Tiles `tile..` of `view` now show pool pages `pages` (indices in the pool).
+    Mapped { view: PoolView, tile: u32, pages: Vec<u32> },
+    /// `n` tiles from `tile` of `view` show no page any more.
+    Unmapped { view: PoolView, tile: u32, n: u32 },
+}
+
+#[derive(Default)]
+struct Known {
+    /// The last processor-only page window made, waiting for its GPU twin.
+    /// (base, size, the thread that made it): the boot makes both on one thread, back to back.
+    cpu: std::collections::HashMap<std::thread::ThreadId, (usize, usize)>,
+    pair: Option<(usize, usize, usize)>,
+    pool: Option<(usize, u32)>,
+}
+
+static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+static LISTENERS: RwLock<Vec<fn(&PoolEvent)>> = RwLock::new(Vec::new());
+static FOREIGN: host::Counter = host::Counter::new("mem: pages of another allocation mapped in the streaming windows");
+static POOL_EVENTS: host::Counter = host::Counter::new("mem: streaming pool events");
+
+/// Called for every region mem makes.
+pub(crate) fn region_made(what: &str, base: usize, size: usize) {
+    let me = std::thread::current().id();
+    let mut g = KNOWN.lock().unwrap();
+    let k = g.get_or_insert_with(Default::default);
+    match what {
+        "processor-only page window" => {
+            k.cpu.insert(me, (base, size));
+        }
+        "streaming GPU window" => match k.cpu.remove(&me).filter(|c| c.1 == size) {
+            Some((c, _)) => k.pair = Some((c, base, size)),
+            None => host::log!("mem: a streaming GPU window with no processor-only twin of its size made just before on its thread"),
+        },
+        // The twins are made back to back (exe: X-74): anything between ends the wait.
+        _ => {
+            k.cpu.remove(&me);
+        }
+    }
+}
+
+/// Called for every physical-page allocation.
+pub(crate) fn pages_made(flags: u64, section: usize, count: u64) {
+    if flags == POOL_PAGE_FLAGS {
+        KNOWN.lock().unwrap().get_or_insert_with(Default::default).pool = Some((section, count as u32));
+    }
+}
+
+/// The streaming pool's two windows, once the pair and the pool both exist.
+pub fn pool_windows() -> Option<PoolWindows> {
+    let g = KNOWN.lock().unwrap();
+    let k = g.as_ref()?;
+    let ((cpu, gpu, window), (section, pages)) = (k.pair?, k.pool?);
+    Some(PoolWindows { cpu, gpu, window, section, pages })
+}
+
+/// Call `f` for every map and unmap in the streaming pool's windows, outside mem's lock.
+pub fn on_pool(f: fn(&PoolEvent)) {
+    LISTENERS.write().unwrap().push(f);
+}
+
+/// A game page number to its index in the streaming pool.
+pub fn pool_page(page: u64) -> Option<u32> {
+    let w = pool_windows()?;
+    let (sec, off) = crate::page_of(page)?;
+    (sec == w.section).then(|| (off / PAGE as u64) as u32)
+}
+
+/// The game page number of the streaming pool's page `index` (the inverse of `pool_page`), for
+/// calls that name pool pages by index (copy-queue page mappings): map it with `mem::map_pages`.
+pub fn pool_page_number(index: u32) -> Option<u64> {
+    let w = pool_windows()?;
+    crate::state().pages.page_number(w.section, index as u64)
+}
+
+/// mem's map events to pool events.
+pub(crate) fn translate(ev: &[MapEvent]) {
+    let l: Vec<fn(&PoolEvent)> = LISTENERS.read().unwrap().clone(); // called with no lock of mem's held
+    if l.is_empty() {
+        return;
+    }
+    let Some(w) = pool_windows() else { return };
+    let serving = SERVING.with(|s| s.get());
+    let view_of = |va: usize| {
+        if w.cpu == w.gpu && va >= w.cpu && va < w.cpu + w.window {
+            Some((serving.unwrap_or(PoolView::Cpu), ((va - w.cpu) / PAGE) as u32))
+        } else if va >= w.cpu && va < w.cpu + w.window {
+            Some((PoolView::Cpu, ((va - w.cpu) / PAGE) as u32))
+        } else if va >= w.gpu && va < w.gpu + w.window {
+            Some((PoolView::Gpu, ((va - w.gpu) / PAGE) as u32))
+        } else {
+            None
+        }
+    };
+    for e in ev {
+        let p = match *e {
+            MapEvent::Mapped { va, len, section, offset } => {
+                let Some((view, tile)) = view_of(va) else { continue };
+                if section != w.section {
+                    FOREIGN.hit();
+                    continue;
+                }
+                let first = (offset / PAGE as u64) as u32;
+                PoolEvent::Mapped { view, tile, pages: (first..first + (len / PAGE) as u32).collect() }
+            }
+            MapEvent::Unmapped { va, len } => {
+                let Some((view, tile)) = view_of(va) else { continue };
+                PoolEvent::Unmapped { view, tile, n: (len / PAGE) as u32 }
+            }
+        };
+        POOL_EVENTS.hit();
+        for f in l.iter() {
+            f(&p);
+        }
+    }
+}
+
+// ---- One window for both views (the game's own single-window layout; exe: B-14, X-140, X-141) ----
+//
+// The boot asks for a processor window and a GPU window of the same pages. On PC they are one
+// view: the GPU window's reservation answers the processor window's base. The game then skips
+// its card-to-processor readback (list slot 62) and its address translations between the windows
+// become no-ops. Each 64 KiB tile holds one page at a time, and the streamer maps it through
+// either window or both (exe: B-14). So mem keeps, per tile, which views have it mapped: the
+// first map shows the page; a second view's map of the same page only tells stream; the page goes
+// when the last view unmaps it. A second view mapping a different page is counted (B-14 says
+// never) and shown. Two windows by default; `VICTORY_MEM_ONE_POOL_WINDOW=1` makes them one.
+
+/// One window for both views.
+pub(crate) fn one_window() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Off by default: b-toc1 showed the game map another page through one view while the other
+    // still held the tile, and its archive table read through the remapped page (the gate3a trap).
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_ONE_POOL_WINDOW").as_deref() == Ok("1"))
+}
+
+/// The GPU window's base when it shares the processor window: that window, if it waits for a
+/// twin of this size.
+pub(crate) fn twin(size: usize) -> Option<usize> {
+    if !one_window() {
+        return None;
+    }
+    let g = KNOWN.lock().unwrap();
+    let me = std::thread::current().id();
+    g.as_ref()?.cpu.get(&me).filter(|c| c.1 == size).map(|c| c.0)
+}
+
+/// Per tile of the shared window: the views that map it (bit 0 processor, bit 1 GPU) and its page.
+static SHARED: Mutex<Option<std::collections::HashMap<u32, (u8, u64)>>> = Mutex::new(None);
+static SECOND_VIEW: host::Counter = host::Counter::new("mem: shared pool window: a second view's map of a tile's page (stream told, nothing remapped)");
+static KEPT: host::Counter = host::Counter::new("mem: shared pool window: unmaps kept while the other view still maps the tile");
+static DIFFERENT: host::Counter = host::Counter::new("mem: shared pool window: a view mapped a page other than the one the other view maps there (remapped: that view now sees it)");
+static REMAPPED: host::Counter = host::Counter::new("mem: shared pool window: a view mapped another page over its own (replaced, as the console does)");
+
+thread_local! {
+    /// The view whose call is being served, for the real events it causes.
+    static SERVING: std::cell::Cell<Option<PoolView>> = const { std::cell::Cell::new(None) };
+}
+
+/// What to do for one page of a map or unmap through `view`: `true` when mem maps or unmaps it
+/// for real (its events then carry `view`), `false` when only stream is told (`told`).
+/// A change only stream hears of: (view, tile, the page for a map; none for an unmap).
+pub(crate) type Told = (PoolView, u32, Option<u64>);
+
+pub(crate) fn shared_step(va: usize, page: Option<u64>, view: PoolView, told: &mut Vec<Told>) -> bool {
+    let Some(w) = pool_windows().filter(|w| w.cpu == w.gpu && va >= w.cpu && va < w.cpu + w.window) else {
+        return true;
+    };
+    let tile = ((va - w.cpu) / PAGE) as u32;
+    let bit = if view == PoolView::Cpu { 1u8 } else { 2 };
+    let mut g = SHARED.lock().unwrap();
+    let t = g.get_or_insert_with(Default::default).entry(tile).or_insert((0, 0));
+    match page {
+        Some(p) if t.0 != 0 && t.1 == p => {
+            t.0 |= bit;
+            SECOND_VIEW.hit();
+            told.push((view, tile, Some(p)));
+            false
+        }
+        Some(p) => {
+            // The other view holds the tile's page: one window cannot show both. B-14 says never.
+            if t.0 & !bit != 0 {
+                if DIFFERENT.hit() <= 8 {
+                    host::log!("mem: shared pool window: tile {tile} shows page {:#x} (views {:#b}), the {view:?} view maps {p:#x} on thread {:?}", t.1, t.0, std::thread::current().id());
+                }
+                *t = (bit, p);
+            } else {
+                if t.0 != 0 {
+                    REMAPPED.hit();
+                }
+                *t = (t.0 | bit, p);
+            }
+            true
+        }
+        None if t.0 & !bit != 0 => {
+            t.0 &= !bit;
+            KEPT.hit();
+            told.push((view, tile, None));
+            false
+        }
+        None => {
+            t.0 = 0;
+            true
+        }
+    }
+}
+
+/// Serve `f` as `view`'s call (its real map events carry that view).
+pub(crate) fn serving<R>(view: PoolView, f: impl FnOnce() -> R) -> R {
+    SERVING.with(|s| s.set(Some(view)));
+    let r = f();
+    SERVING.with(|s| s.set(None));
+    r
+}
+
+/// Tell stream what a shared-window call changed only in its books (no mem lock held).
+pub(crate) fn tell(told: Vec<Told>) {
+    let l: Vec<fn(&PoolEvent)> = LISTENERS.read().unwrap().clone(); // called with no lock of mem's held
+    for (view, tile, page) in told {
+        let p = match page {
+            Some(pg) => match pool_page(pg) {
+                Some(i) => PoolEvent::Mapped { view, tile, pages: vec![i] },
+                None => {
+                    FOREIGN.hit();
+                    continue;
+                }
+            },
+            None => PoolEvent::Unmapped { view, tile, n: 1 },
+        };
+        let p = &p;
+        POOL_EVENTS.hit();
+        for f in l.iter() {
+            f(p);
+        }
+    }
+}
+
+/// The shared window's book for the tile holding `va`: (tile, views bits, page), if `va` is in it.
+pub(crate) fn shared_book(va: usize) -> Option<(u32, Option<(u8, u64)>)> {
+    let w = pool_windows().filter(|w| w.cpu == w.gpu && va >= w.cpu && va < w.cpu + w.window)?;
+    let tile = ((va - w.cpu) / PAGE) as u32;
+    Some((tile, SHARED.lock().unwrap().as_ref().and_then(|m| m.get(&tile).copied())))
+}
