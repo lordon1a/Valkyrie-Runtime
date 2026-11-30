@@ -143,8 +143,30 @@ static HEAPS_AHEAD: host::Counter = host::Counter::new("stream: tile heaps made 
 /// A take left the tiles low: wire's flusher makes a heap ahead.
 pub static HEAPS_LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static CAP_REFUSED: host::Counter = host::Counter::new("stream: card heaps refused at the tile heap cap (VICTORY_TILE_HEAP_CAP_MB; the tiles stay unbacked and read zeros)");
+
+/// Akış kart heap'lerinin tavanı (30.11): `VICTORY_TILE_HEAP_CAP_MB`, varsayılan 2816 MB, 0 tavansız.
+/// Windows kart belleğini de süreç commit'ine sayar (heap başına +64 MiB, run_0075); 8 GB kartta
+/// taşmayı da önler. Tavanda yeni heap yapılmaz: karo karşılıksız kalır (sıfır okur), sayılır.
+fn tile_heap_cap() -> u64 {
+    static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("VICTORY_TILE_HEAP_CAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2816) << 20)
+}
+
+fn stream_heap_bytes() -> u64 {
+    mem::ledger::owners().iter().find(|o| o.0 == "stream: tile heaps").map_or(0, |o| o.1.max(0) as u64)
+}
+
 /// A card heap of `tiles` 64 KiB tiles, in mem's ledger as stream's.
 pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
+    let cap = tile_heap_cap();
+    if cap != 0 && stream_heap_bytes() + tiles * 65536 > cap {
+        CAP_REFUSED.hit();
+        if CAP_REFUSED.get() <= 4 {
+            host::log!("stream: tile heap cap {} MiB reached ({} MiB held): no new heap", cap >> 20, stream_heap_bytes() >> 20);
+        }
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
+    }
     let d = D3D12_HEAP_DESC {
         SizeInBytes: tiles * 65536,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1096,7 +1118,9 @@ impl D3dCard {
             Ok((up, what)) => Some(Job { range, ticket, len, up, what }),
             Err(e) => {
                 FAILED.hit();
-                host::log!("stream: a card copy of {len} bytes at {gpu:#x} refused: {e}");
+                if FAILED.get() <= 16 {
+                    host::log!("stream: a card copy of {len} bytes at {gpu:#x} refused: {e}");
+                }
                 None
             }
         }
@@ -2021,7 +2045,9 @@ impl Card for D3dCard {
                 Ok(r) => r,
                 Err(e) => {
                     FAILED.hit();
-                    host::log!("stream: card memory for window tile {tile} refused: {e}");
+                    if FAILED.get() <= 8 {
+                        host::log!("stream: card memory for window tile {tile} refused: {e}");
+                    }
                     return;
                 }
             };
