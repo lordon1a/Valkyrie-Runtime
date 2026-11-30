@@ -20,6 +20,11 @@ IZLE=$!
 if [ "${OLCER:-1}" != 0 ]; then
   python -I /c/CLLL/.calisma/yeni-runtime/araclar/olcer.py "$R/logs/$AD.olcer.tsv" >/dev/null 2>&1 &
 fi
+# Bellek defteri (DEFTER=0 kapatır; DEFTER=30,110 gibi saniyeler): her MB'ın sahibi ve RAM'deki payı
+# -> logs/$AD.defter.txt.
+if [ "${DEFTER:-30,100}" != 0 ]; then
+  python -I /c/CLLL/.calisma/yeni-runtime/araclar/defter.py "$AD" "${DEFTER:-30,100}" >/dev/null 2>"$R/logs/$AD.defter.err" &
+fi
 # Otomatik Enter (OTO_ENTER=0 kapatır): ilk sahne Enter bekler. İlk kare logda görününce
 # K1 profili (30.11): VICTORY_SERIES_S=1 (küçük konsol bütçeleri, sites/host.series-s.patches.txt) ve
 # VICTORY_D3D_DEBUG=0 (debug katmanı kapalı). Geri almak: ek argüman VICTORY_SERIES_S=0 / VICTORY_D3D_DEBUG=1.

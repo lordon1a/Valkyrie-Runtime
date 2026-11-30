@@ -5,6 +5,10 @@
 //! RT_RUN_SECONDS (bu kadar saniye sonra koşu temiz biter; yoksa oyun kendi bitene kadar),
 //! RT_COUNT_CALLS=0 (import sayaç thunk'ları kapalı). Eski tabanın VICTORY_* düğmeleri aynen geçerli.
 
+// Bellek defteri: Rust yığınının canlı baytları (host::heap), mem'in saniyelik göstergelerinde.
+#[global_allocator]
+static HEAP: host::heap::Counting = host::heap::Counting;
+
 fn main() {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let flags: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("RT_") || k.starts_with("VICTORY_")).map(|(k, v)| format!("{k}={v}")).collect();

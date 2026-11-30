@@ -251,3 +251,13 @@ Kanıtlı (yr-1201-0131, run_0108 ayarları):
 - Yükleyici 120 s'de başlıyor; 121-128 s sayfa girişi 68-151k/s (disk 270-590 MB/s), kart>1 s ilk 128 s, son kare 144 s.
 - Bizim katman kare süresi 70-120 s'de 79→547 ms, kilit beklemesi 10 s'de 28-53 s: sayfalamanın CPU tarafı.
 Sonuç: donmanın kökü fiziksel RAM yetersizliği → disk sayfalaması. VRAM ve havuz denemeleri bu yüzden sonuç vermedi.
+
+## 01.12 02:05 — Bellek defteri (defter.py + Rust yığın sayacı + D3D PC sahipleri)
+Kanıtlı (yr-1201-0146, yr-1201-0151, 150 s, follow):
+- 132 s: süreç özel 12.5 GB, RAM'de yalnız ~2.3 GB. mem'in tanımadığı özel 9.3 GB:
+  yazma-birleşik (0x404) 4.9 GB (1-64 MB'lık 146 + 64-256 MB'lık 18 ayırma, 63 s'de 4.0 GB, büyüyor),
+  RW >=256 MB 1.45 GB (2 blok: 1 GB + büyüyen ~0.45 GB), 0x1+RW yığın segmentleri 1.36 GB, küçük RW ~0.7 GB.
+- Rust yığınımız (host::heap): 121 s'de 1.34 GB canlı, yalnız 349 MB'ı 1 MB+ blok -> küçük RW/yığın segmentleriyle örtüşüyor.
+- Bizim yaptığımız D3D UPLOAD/READBACK toplam ~0.45 GB (present readback 316 MB, stream buffers 64, tablolar). Yani 4.9 GB yazma-birleşiğin sahibi bizim D3D kaynaklarımız DEĞİL; sürücü (komut tamponları/iç halkalar) ya da oyunun kaydedilmeyen kaynakları.
+- mapped 3,016 MB (bilinmeyen) = mem'in havuz bölüm görünümü olmalı (aynı boy); RAM'de 0.1-0.4 GB.
+Tahmin: yazma-birleşik büyüme sürücünün komut ayırıcı/kopya kuyruğu belleği. Sıradaki ölçüm: VirtualAlloc/MapViewOfFile çağıranını (modül) 0x400 bayrağıyla sayan kanca.

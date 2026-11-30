@@ -178,10 +178,18 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         for (name, v) in gauges(&f, streamed, &info, w) {
             host::meter::gauge(name, v);
         }
+        // Bellek defteri: Rust yığını (bizim Vec/Box tamponlarımız), defterin "outside mem: private"ıyla kıyas için.
+        let (heap, heap_big, heap_peak) = host::heap::figures();
+        host::meter::gauge("host: Rust heap live MB", heap as f64);
+        host::meter::gauge("host: Rust heap in blocks of 1 MB or more MB", heap_big as f64);
+        host::meter::gauge("host: Rust heap peak MB", heap_peak as f64);
         // The gauges reach the meter's line each second; the whole line goes to the log each minute.
         if minute.is_none_or(|m| m.elapsed().as_secs() >= 60) {
             minute = Some(std::time::Instant::now());
             host::meter::gauge("mem: card heaps that read like PC memory MB", crate::honest::check() as f64);
+            for l in crate::ledger::pc_report() {
+                host::log!("mem: D3D PC made by owner: {l}");
+            }
             host::log!("{}", line(&f, streamed, SYSTEM.load(Ordering::Relaxed), &info, w));
             // The shared segment: system memory the card reaches (the opened PC memory, what Windows
             // demotes over the local budget). A create fails for memory only when both are spent.

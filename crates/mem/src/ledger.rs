@@ -40,6 +40,11 @@ pub fn opened_existing(what: &str, bytes: u64) {
     e.0 += bytes;
     e.1 += 1;
 }
+/// Bellek defteri: Direct3D'nin PC belleği sahibine göre (yapılan, birikimli) ve kartta canlı olan.
+pub fn pc_report() -> Vec<String> {
+    pc_dump()
+}
+
 fn pc_dump() -> Vec<String> {
     let mut v: Vec<_> = PC_MADE.lock().unwrap().iter().map(|(k, &(b, n))| (k.clone(), b, n)).collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.1));
