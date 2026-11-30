@@ -2,3 +2,12 @@
 /kosular/
 *.pdb
 __pycache__/
+*.exe
+*.dll
+*.xvc
+*.pak
+*.rpf
+*.bmp
+/logs/
+.env
+*.log

@@ -1,0 +1,74 @@
+# AGENTS.md — rules for anyone working in Valkyrie-Runtime
+
+Binding for every agent (Claude, Codex, Gemini, others) and every human. Read this file first, then `HANDOFF.md`.
+
+## 1. Start of a session (always, in this order)
+
+1. Read `HANDOFF.md`: current state, the exact next step, how to verify it.
+2. Read `GECICI_YAMALAR.md`: the temporary patches. Do not report anything as "working" without checking that
+   it does not rest on one of them silently.
+3. Skim the newest file in `docs/handoffs/` and the last 10 commits (`git log --oneline -10`).
+4. If you will build or run: read `docs/RUNNING.md`.
+
+## 2. End of a session (or when your limit is near)
+
+Do these **before** you run out. A half-finished change with a good handoff is worth more than a finished change
+nobody can continue.
+
+1. Commit what compiles, even if unfinished, on the current branch. Put `WIP:` in the message if it is not done.
+2. Rewrite `HANDOFF.md` (template inside it): state, next step, verification command, open risks.
+3. Add `docs/handoffs/YYYY-MM-DD-<agent>-<topic>.md` covering:
+   - what you tried;
+   - numbers you measured, with run ids;
+   - what failed and why;
+   - what you would do next.
+4. If you added or changed a temporary bridge: update `GECICI_YAMALAR.md` in the same commit.
+5. If you made an architectural decision: add it to `docs/DECISIONS.md`.
+
+## 3. Evidence rules
+
+- Never write "works", "fixed" or "done" for something you did not see. Name the run id, counter or log line.
+- Keep proven facts and guesses apart in `STATUS.md` and handoffs (sections "Proven" and "Not proven").
+- One variable per run. A run that changes two things proves nothing.
+- Look at the frame (still image) before believing any number about rendering.
+- A temporary patch is closed only with evidence (run id + commit), and its row is never deleted.
+
+## 4. Safety and machine rules
+
+- **One heavy job at a time**: one build or one game run. Never both.
+- The owner uses the PC during runs. Expect noise; never ask them to stop using it.
+- Do not change system settings (pagefile, drivers, power plans). Propose them to the owner.
+- No downloads without the owner's explicit permission.
+- Never read or print passwords, tokens or webhook URLs. Never commit secrets.
+- Do not touch AMD CPU patch entries (`sites/host.cpu.patches.txt`) unless the task is about them.
+
+## 5. Repository rules
+
+- **No game files, executables, SDK headers or SDK documentation** in this repository, ever. `sites/` holds RVAs,
+  hashes and small constant tables only.
+- Commit message format: `<area>: <what changed> (<evidence>)`. Areas: `mem`, `stream`, `gfx`, `shader`,
+  `xlate`, `rt`, `host`, `sys`, `gozlem`, `tools`, `docs`.
+- **No co-author or tool attribution lines** in commits or PRs.
+- No force-push to `main`. Larger experiments go on a branch named `exp/<topic>`.
+- Every new runtime switch is an environment variable `VICTORY_<NAME>`:
+  - its default goes in `docs/RUNNING.md`;
+  - every bridge must be reversible by a switch.
+- Rust: `cargo build --offline --profile diag -p app` must pass before a commit. Python tools: `python -m py_compile`.
+
+## 6. Style of code
+
+- Follow the surrounding code: counters (`host::Counter`), `host::log!`, `host::stop!` for unwritten paths.
+- Comments say *why*. Measured numbers go in comments with their run id.
+- Turkish or English comments are both fine. Documentation meant for outside readers (README, docs/) is English.
+
+## 7. Where things are
+
+| Need | File |
+|---|---|
+| Current state and next step | `HANDOFF.md` |
+| Dated proven facts | `STATUS.md` |
+| Temporary bridges | `GECICI_YAMALAR.md` |
+| Why something is built the way it is | `docs/DECISIONS.md` |
+| Build, run, switches | `docs/RUNNING.md` |
+| Architecture | `README.md` §4–§6, `docs/diagrams/architecture.svg` |
+| Session history | `docs/handoffs/` |
