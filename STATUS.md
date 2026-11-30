@@ -237,3 +237,8 @@ Sıradaki: paylaşımlı segmentin 4.5 GB'ının dökümü (hangi heap/kaynak PC
 Kanıtlı:
 - run_0111 (VICTORY_STREAM_CONVERTER=1, tek değişken; kosu.sh varsayılanı 0): 155 s'de TAKILMA, 145 s'de kare 2185 (run_0108: 1952), istek 112k (aynı), kart tepe 8311/7249 MB.
 - Belirgin fark yok; varsayılan 0 kaldı. Donmayı değiştirmiyor.
+
+## 30.11 18:55 — follow kapalı (run_0112)
+Kanıtlı:
+- run_0112 (VICTORY_LOADER_WORD varsayılan, yeni düzeltmelerle): 147 s'de aynı TAKILMA, en az boş RAM 33 MB, kart 6995/7249 MB, PC segmenti 4494 MB.
+- Donma follow'dan bağımsız. Yükleyici yine ~115 s'de başlıyor.
