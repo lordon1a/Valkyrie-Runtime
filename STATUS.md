@@ -112,3 +112,11 @@ Kanıtlı (temiz PC, sızıntı yok: koşudan sonra sahipsiz commit −51 MB):
 - X (fsr + hedef yaması açık): görüntü var. S: 30 sn çökmesiz, 9,84 GB, ama düzlem 0 ve düzlem 1 hâlâ siyah. Hedef yaması S'te gerekli (yoksa int3 0x142473e88).
 Tahmin: S siyahlığının kalan şüphelisi FSR yaması (oyunun kendi ölçekleyicisi, tür 6) ya da S'in iki düzlemli bileşim yolu.
 Sıradaki: upstream (D33T0X/Native-Runtime, 183 yeni commit) PIX yakalaması / yazma izleme araçlarıyla S'te düzlem 0'a kimin yazdığını bulmak.
+
+## 30.11 12:20 — Series S siyah ekran ÇÖZÜLDÜ, K1 600 s dünya yüklemesinde bellekten kapandı
+- Kanıtlı: S siyahının kökü 256 bayt hizasız sabit tamponlar (…ff80, kare başına ~22) → null CBV → UI sıfır okuyordu. Düzeltme: 32 MB upload ayna halkasına kopya (VICTORY_CB_MIRROR=0 kapatır), varsayılan düzlem = son (4K UI). S'te logo, dil menüsü görünür (commit 1c9288c). 9069c28 uygulanmadı (VICTORY_OUTPUT'a bağlı, bize uymuyor).
+- Kanıtlı: sites/ artık yeni-runtime git'inde; kosu.sh oradan okur; native-runtime-notes temiz.
+- Kanıtlı: K1 koşusu run_0072: 138 s, PC KORUMA (commit). Tepe süreç 12,07 GB, VRAM 4,59 GB, sahipsiz commit +17 MB, bilinmeyen import 0. Ayrıntı K1_KAPANIS.md.
+- Tahmin: yükleme sırasındaki +1,9 GB'ın büyük kısmı stream tarafı (pool penceresi dışında 811 MB gelen bayt).
+- Park: oyun düzlemi 0 (1080p) + UI düzlemi 1 birleştirmesi yazılmadı; dünyada oyun görüntüsü için gerekecek.
+- Sıradaki: dünya yüklemesi bellek ölçümü → ≤11 GB → 600 s tekrar.
