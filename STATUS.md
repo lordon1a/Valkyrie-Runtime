@@ -191,3 +191,10 @@ Kanıtlı:
 - Yükleyici 395 s'de gerçekten çalışmaya başladı (asked_new 0→238, steps 13), 480 s civarında ilerleme durdu ("paused 1").
 - Tepe: süreç özel 18.4 GB, commit 33.1/57 GB, en az boş RAM 92 MB, kart 7488/7249 MB.
 Kanıtsız: takılmanın sebebi RAM/VRAM baskısı mı, yükleyicinin beklediği bir iş mi.
+
+## 30.11 18:05 — AMD yamaları yerinde (run_0104)
+Kanıtlı:
+- bind.rs: cpu-clzero-loop (stub'a call), cpu-monitorx (NOP), cpu-mwaitx (PAUSE+NOP) yazıldı; cpu-insertq bilerek #UD yolunda. Açılışta "26 patch sites applied" (önce 12).
+- run_0104 150 s temiz. AMD istisnası: 3 (INSERTQ); önce ~57k/s (run_0103 amd-rip ~28 M / 498 s).
+- 145 s'de kare 3342 (run_0103: 2768) → +%21 kare.
+- Yükleyici hâlâ 115 s'de başlamamış (required 0/13/0) — giriş gecikmesinin ana sebebi AMD değil.

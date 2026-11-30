@@ -750,6 +750,34 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             code.extend([0xff, 0x25, 0, 0, 0, 0]);
             code.extend((victory_inline_common as *const () as u64).to_le_bytes());
             call_to(near_stub(img, &code))?
+        } else if with == "cpu-clzero-loop" {
+            // CPU-1 (30.11, run_0103: ~28 M #UD in 498 s, nearly all here and in MONITORX/MWAITX):
+            // a CLZERO loop becomes a call to a stub doing the same loop with plain stores.
+            // Two shapes, told apart by the site's first bytes:
+            //   A  clzero; add P,64; cmp P,E; jb A          (regs P E, P is rax)
+            //   B  mov rax,C; add C,64; clzero; cmp C,E; jb B   (regs C E)
+            // The stub keeps every register but those the loop itself changes, ends with the same
+            // cmp (same flags), and the span after the call is NOPs. Branches enter at the start only.
+            let (Some(a), Some(e)) = (s.with.get(1).and_then(|r| reg_num(r)), s.with.get(2).and_then(|r| reg_num(r))) else {
+                return Err(format!("host: site {}: cpu-clzero-loop needs two registers", s.name));
+            };
+            let shape_a = unsafe { rd::<[u8; 3]>(at) } == [0x0f, 0x01, 0xfc];
+            call_to(near_stub(img, &clzero_stub(shape_a, a, e)))?
+        } else if with == "cpu-monitorx" {
+            // Arms an address monitor: nothing to do without MWAITX's wait. 3-byte NOP.
+            if s.len != 3 {
+                return Err(format!("host: site {}: cpu-monitorx is 3 bytes", s.name));
+            }
+            vec![0x0f, 0x1f, 0x00]
+        } else if with == "cpu-mwaitx" {
+            // A timed wait whose caller re-checks its condition in a loop: PAUSE + NOP, a spin hint.
+            if s.len != 3 {
+                return Err(format!("host: site {}: cpu-mwaitx is 3 bytes", s.name));
+            }
+            vec![0xf3, 0x90, 0x90]
+        } else if with == "cpu-insertq" {
+            // Rare (~5 k in a 498 s run): stays with the #UD emulation in crash.rs. Checked only.
+            return Err(String::new());
         } else if with == "jmp" {
             let to = site_export(&s.name)?;
             if s.len < 14 {
@@ -771,6 +799,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
         // A site that cannot be made is left out: the game's own bytes stay.
         let bytes = match made {
             Ok(b) => b,
+            Err(e) if e.is_empty() => continue,
             Err(e) => {
                 crate::go_on(&e);
                 continue;
@@ -882,6 +911,43 @@ extern "C" fn inline_dispatch(info: *const usize, saved: *const usize) {
         }
         std::mem::transmute::<usize, Call>(*info)(args[0], args[1], args[2], args[3]);
     }
+}
+
+/// x86-64 register number of a 64-bit register name.
+fn reg_num(r: &str) -> Option<u8> {
+    const N: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    N.iter().position(|x| x.eq_ignore_ascii_case(r)).map(|i| i as u8)
+}
+
+/// The CLZERO loop of a cpu-clzero-loop site (see apply_sites), with eight 8-byte zero stores
+/// per 64-byte line through a scratch register (r11, or rcx) saved around the loop.
+fn clzero_stub(shape_a: bool, a: u8, e: u8) -> Vec<u8> {
+    let rex = |r: u8, b: u8| 0x48 | ((r >> 3) << 2) | (b >> 3);
+    let t: u8 = if a != 11 && e != 11 { 11 } else { 1 };
+    let mut c = Vec::new();
+    if t >= 8 { c.push(0x41); }
+    c.push(0x50 + (t & 7)); // push t
+    let top = c.len();
+    if !shape_a {
+        c.extend([rex(a, 0), 0x89, 0xc0 | ((a & 7) << 3)]); // mov rax, a
+        c.extend([rex(0, a), 0x83, 0xc0 | (a & 7), 0x40]); // add a, 64
+    }
+    let line = if shape_a { a } else { 0 };
+    c.extend([rex(line, t), 0x89, 0xc0 | ((line & 7) << 3) | (t & 7)]); // mov t, line
+    c.extend([rex(0, t), 0x83, 0xe0 | (t & 7), 0xc0]); // and t, -64
+    for k in 0..8u8 {
+        c.extend([rex(0, t), 0xc7, 0x40 | (t & 7), k * 8, 0, 0, 0, 0]); // mov qword [t+8k], 0
+    }
+    if shape_a {
+        c.extend([rex(0, a), 0x83, 0xc0 | (a & 7), 0x40]); // add a, 64
+    }
+    c.extend([rex(e, a), 0x39, 0xc0 | ((e & 7) << 3) | (a & 7)]); // cmp a, e
+    let back = top as isize - (c.len() as isize + 2);
+    c.extend([0x72, back as i8 as u8]); // jb top
+    if t >= 8 { c.push(0x41); }
+    c.push(0x58 + (t & 7)); // pop t (flags kept)
+    c.push(0xc3);
+    c
 }
 
 /// A stub within reach of a rel32 call from the image.
