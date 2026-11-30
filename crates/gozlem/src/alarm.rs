@@ -159,7 +159,16 @@ pub fn sample() -> String {
         static LOW_R: AtomicU64 = AtomicU64::new(0);
         static FIRED: AtomicBool = AtomicBool::new(false);
         let step = |a: &AtomicU64, low: bool| if low { a.fetch_add(1, Relaxed) + 1 } else { a.store(0, Relaxed); 0 };
-        let nc = step(&LOW_C, mb(m.commit_limit.saturating_sub(m.commit_used)) < 400.0);
+        // 30.11: Windows sistem yönetimli sayfa dosyasını büyütürken (sınır 32,7 -> 33,8 GB, run_0079)
+        // erken kesmesin: sınır son 10 s'de büyüdüyse commit sayacı sıfırlanır. Büyüyemezse eski kural.
+        static LIMIT: AtomicU64 = AtomicU64::new(0);
+        static GREW_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let was = LIMIT.swap(m.commit_limit, Relaxed);
+        if was != 0 && m.commit_limit > was {
+            *GREW_AT.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        let growing = GREW_AT.lock().unwrap().is_some_and(|t| t.elapsed().as_secs() < 10);
+        let nc = step(&LOW_C, !growing && mb(m.commit_limit.saturating_sub(m.commit_used)) < 400.0);
         let nr = step(&LOW_R, mb(m.ram_free) < 50.0);
         if (nc >= 3 || nr >= 5) && !FIRED.swap(true, Relaxed) {
             let text = format!(

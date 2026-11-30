@@ -3,7 +3,7 @@
 "Menüde çalıştı, tamamdır" denmez. Aşağıdakilerin her biri geçici köprüdür. Sırası gelince açık dünya yüküne göre kalıcı hale getirilir. Bir madde kapanınca kanıtıyla (koşu no, commit) buraya yazılır, satır silinmez.
 
 ## 1. Tile heap tavanı kör bir fren
-- Şu an: `VICTORY_TILE_HEAP_CAP_MB` (varsayılan 2816, commit 4568cfc). Tavana gelince yeni heap açılmıyor, karo karşılıksız kalıp sıfır okuyor.
+- Şu an: `VICTORY_TILE_HEAP_CAP_MB` var ama varsayılanı KAPALI (0). 2816 ile dünya yüklemesi tavana vurdu: 12.054 heap reddi, reddedilen dokular "bütün" yapıldı (süreç 15 GB), ardından GPU kaybı (run_0093). Kör tavan ters tepiyor.
 - Risk: agresif doku akışında sert bir alt sınır (1024 MB denemesi, run_0077) oyunu karo beklerken dondurur ya da boş doku gösterir.
 - Kalıcı yol:
   - boşalan karoların gerçek geri dönüşümü;
@@ -17,10 +17,16 @@
 - Kalıcı yol: Series S'in hizalamayı kaçırdığı noktayı (…ff80, 0x80 hizalı ayırıcı) kökünden bulup oyunun ayırıcısını 256'ya hizalamak.
 
 ## 3. Series S bütçe yamaları Series X boyuna çekildi
-- `e2` WC havuzu 1277 → 2199 MiB (kopyalanan tabloda, `boot_pool_e2`).
-- Hedef/derinlik sayfa bütçesi 297 → 710 MiB (`small_target_pages`, sites/host.series-s.patches.txt).
+- 30.11 DARALTILDI (ölçümle):
+  - Hedef/derinlik bütçesi: 297'de açılışta tuzak (0x2473e88), 305/312 tuzak, 320/330/380/500 geçti. Şimdi 336 MiB (eskisi 710). Neden: oyun S'te tam bir 4K hedef seti istiyor (3840x2160 D32S8 64 MB, BGRA8/R11G11B10/R10G10B10A2/RGBA8). PC D3D12 her birine konsoldan biraz büyük boyut veriyor (ör. 65.280 KiB / 64.800 ham), toplamda ~16-23 MiB taşıyor. Bütçeyi bir kez açılışta dolduruyor (0x142473e20).
+  - e2 WC havuzu: 1277'de açılışta tuzak (0x2219650), 1350/1450/1600 geçti. Şimdi 1536 MiB (eskisi 2199). Kare başı havuz olduğu için dünyada daha fazlası gerekebilir; `VICTORY_SMALL_E2_MB` ile ayarlanır.
+  - Kazanç ≈ 1 GB section. Dünya koşusu 240 s'yi tuzaksız geçti (run_0094).
+- Açık soru: S'in neden 4K hedef seti seçtiği (ekran seçeneği 1920x1080; arayüz düzlemi 4K). Gerçek S'te de böyle mi, yoksa bizim verdiğimiz bir cevaptan mı?
 - Risk: 16 GB RAM + 8 GB VRAM hedefinde fazladan her 1 GB kritik. Ölçüm: koşu sırasında oyunun pagefile destekli section'ları sahipsiz commit'i +4,7 GB artırıyor (run_0078).
-- Kalıcı yol: dünyaya oturunca bu alanların S'te neden taştığını bulup S boyuna geri sıkıştırmak.
+- Kalıcı yol: PC boyut farkını hedef setinde konsol boyutuyla cevaplamak (size_desc gibi) → 297'ye dönmek; e2'nin dünyadaki gerçek tepesini ölçüp kırpmak.
+
+## 3b. PC KORUMA eşiği
+- 30.11: commit kuralı (boş commit < 400 MB, 3 örnek) Windows sayfa dosyasını büyütürken de kesiyordu. Şimdi sınır son 10 s'de büyüdüyse sayaç sıfırlanıyor; büyüyemezse eski kural geçerli. Boş RAM kuralı (< 50 MB, 5 örnek) aynen duruyor.
 
 ## 4. Asıl performans savaşı dünyada
 Bunlar olmadan açık dünya 10 FPS'in üstüne çıkmaz:

@@ -7,3 +7,4 @@ gfx_copy_a3 0x4d9f1a3 11 6c49e826d9d14def inline-call gfx_copy_record r10 r9 rsi
 gfx_copy_b1 0x4eec964 10 c0f3d62f6948db53 inline-call gfx_copy_record rax r9 r8  # X-241, C-03
 gfx_copy_b2 0x4eeca0e 10 630f50904c4b0333 inline-call gfx_copy_record rsi rdi r8  # X-241, C-03
 gfx_copy_b3 0x4eeca89 10 c0f3d72f6948dd06 inline-call gfx_copy_record rax r10 r8  # X-241, C-03
+gfx_output_option 0x1e0fb69 12 ba1dc1752f8da660 inline-call gfx_output_option rdi rsi  # X-727 (30.11): start read of the display option; VICTORY_OUTPUT fits it

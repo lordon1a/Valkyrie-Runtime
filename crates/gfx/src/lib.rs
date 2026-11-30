@@ -31,6 +31,7 @@ mod indirect;
 mod pipelib;
 mod present;
 mod compose;
+mod output;
 mod card;
 mod engine;
 mod later;
@@ -76,6 +77,8 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "site", name: "gfx_copy_record", addr: views::copy_record as *const c_void },
     // exe: X-442. The frame gate's writer hook (sched.rs; its site is the orchestrator's to add).
     host::Export { dll: "site", name: "gfx_gate_written", addr: sched::gate_written as *const c_void },
+    // exe: X-727 (30.11). The start's read of the display option (output.rs, VICTORY_OUTPUT).
+    host::Export { dll: "site", name: "gfx_output_option", addr: output::option as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -2525,6 +2528,14 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         if let Some((bytes, align)) = f(&d1) {
             CONSOLE_SIZES.hit();
             unsafe { *out = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: align } };
+        }
+    }
+    // Teşhis (30.11, S hedef bütçesi): VICTORY_ALLOC_LOG=1 her soruyu (ilk 4000) yazar.
+    static ALOG: OnceLock<bool> = OnceLock::new();
+    if *ALOG.get_or_init(|| std::env::var("VICTORY_ALLOC_LOG").as_deref() == Ok("1")) && ALLOCATION_INFO.get() <= 4000 {
+        let a = unsafe { *out };
+        for (i, g) in unsafe { params(descs, n) }.iter().enumerate() {
+            host::log!("alloclog n={n} i={i} dim {} {}x{}x{} lv {} fmt {} ms {} flags {:#x} -> total {} align {:#x}", g.Dimension.0, g.Width, g.Height, g.DepthOrArraySize, g.MipLevels, g.Format.0, g.SampleDesc.Count, g.Flags.0, a.SizeInBytes, a.Alignment);
         }
     }
     if ALLOCATION_INFO.get() <= 16 {

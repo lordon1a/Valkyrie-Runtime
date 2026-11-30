@@ -11,4 +11,4 @@ fsr_caps_off 05ebe2d0 4 f3026daa86e25afa 800a00c3  # X-719
 #small_pool_e2 06186268 8 39cac2f8630bf5b8 0000708900000000  # X-170
 # Derinlik/hedef görünümlerinin sayfa bütçesi (FUN_141d488a0 -> qword 0x1475eaeb8, 64 KiB sayfa): küçük 0x1290 (297 MiB), X 0x2c60 (710 MiB).
 # 30.11 run_0032: FUN_142473850 görünümleri yeniden yaparken 320 MiB istedi, 0x142473e88'de int3. Küçük konsolda da X'in bütçesi.
-small_target_pages 01d488ac 5 5fc6ce1de6335aed b8602c0000  # yeni (30.11)
+small_target_pages 01d488ac 5 5fc6ce1de6335aed b800150000  # 30.11: S'in 297 MiB'i PC boyutlarıyla ~16-23 MiB taşar (en az 313-320 çalıştı); 336 = 320 + 16 pay. Eski X boyu 0x2c60 (710)

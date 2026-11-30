@@ -354,6 +354,9 @@ pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EX
 /// copies its pool row before main (X-170); at the first XMemVirtualAlloc, before the pools are
 /// made, the copy's e2 gets the Series X size (2199 MiB). Not the .rdata row: patching it there
 /// blanked the picture on Series X too (the constant is read elsewhere).
+/// e2 size on Series S (MiB), 30.11: 1277 traps at boot, 1350 passed; 1536 leaves room for the world (X size 2199).
+const E2_MB: u64 = 1536;
+
 fn small_e2_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -367,8 +370,10 @@ fn small_e2_once() {
         let w = unsafe { &*(at as *const std::sync::atomic::AtomicU64) };
         let now = w.load(std::sync::atomic::Ordering::Relaxed);
         if now == 0x4fd0_0000 {
-            w.store(0x8970_0000, std::sync::atomic::Ordering::Relaxed);
-            host::log!("mem: Series S: boot pool e2 1277 -> 2199 MiB in the game's copied table (X-170)");
+            // VICTORY_SMALL_E2_MB (30.11): the size given (1 MiB steps); the default is the measured minimum's.
+            let mb: u64 = std::env::var("VICTORY_SMALL_E2_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(E2_MB);
+            w.store(mb << 20, std::sync::atomic::Ordering::Relaxed);
+            host::log!("mem: Series S: boot pool e2 1277 -> {mb} MiB in the game's copied table (X-170)");
         } else {
             host::log!("mem: Series S e2: the copied table holds {:#x}, not 1277 MiB; left as it is", now);
         }

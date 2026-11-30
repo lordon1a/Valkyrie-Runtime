@@ -136,3 +136,12 @@ Sıradaki: upstream (D33T0X/Native-Runtime, 183 yeni commit) PIX yakalaması / y
 - Kanıtlı: compose yazıldı (compose.rs; düzlem 0 ölçekli alta, düzlem 1 önceden çarpılmış alfa ile üste; VICTORY_COMPOSE=0 kapatır). Menü/yükleme ekranı 4K doğru (run_0079, 1700 sunum birleşti).
 - Kanıtlanmadı: 3D dünya karesi; dünya yüklemesi hâlâ 101 s'de PC KORUMA ile kapanıyor. Windows sayfa dosyasını kendiliğinden büyütüyor (sınır 32,7 → 33,8 GB) ama boş RAM 150 MB'a düşüyor.
 - Geçici yamalar listesi: GECICI_YAMALAR.md (Yiğit'in kuralı: hiçbiri unutulmaz).
+
+## 30.11 13:40 — S bütçeleri ölçüldü ve daraltıldı; dünya yüklemesi 240 s ayakta
+- Kanıtlı: ekran seçeneği başlangıçta zaten 1920x1080 (yeni site gfx_output_option, VICTORY_OUTPUT ile 1080'e indirme gereksiz çıktı). 4K olan arayüz düzlemi ve 4K hedef seti.
+- Kanıtlı: hedef bütçesi en az 313-320 MiB (297 tuzak) → 336; e2 açılışta en az 1278-1350 → 1536. Ayrıntı GECICI_YAMALAR.md §3.
+- Kanıtlı: tile heap tavanı 2816 dünyada aç bıraktı → GPU kaybı (run_0093); varsayılan kapatıldı.
+- Kanıtlı: PC KORUMA 101. saniyede commit kuralıyla tetiklenmişti (boş commit 274 MB); artık sayfa dosyası büyürken sayaç sıfırlanıyor.
+- Kanıtlı: run_0094: 242 s, süre doldu (çökme/koruma yok). Tepe süreç 13,8 GB, kart 4,75 GB, en az boş RAM 209 MB; t=100 s sahipsiz commit 9,4 GB (baz 5,1).
+- Kanıtlanmadı: 3D dünya karesi. 240 s'de yükleme döngüsü sürüyor; kare 3600 hâlâ yükleme görseli.
+- Yapılmadı: pencere çift kopyası (Adım 2).

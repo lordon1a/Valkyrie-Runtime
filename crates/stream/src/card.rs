@@ -145,12 +145,13 @@ pub static HEAPS_LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 static CAP_REFUSED: host::Counter = host::Counter::new("stream: card heaps refused at the tile heap cap (VICTORY_TILE_HEAP_CAP_MB; the tiles stay unbacked and read zeros)");
 
-/// Akış kart heap'lerinin tavanı (30.11): `VICTORY_TILE_HEAP_CAP_MB`, varsayılan 2816 MB, 0 tavansız.
+/// Akış kart heap'lerinin tavanı (30.11): `VICTORY_TILE_HEAP_CAP_MB`, varsayılan 0 (kapalı). 2816 ile dünya
+/// yüklemesi tavana vurdu: 12.054 heap reddi, dokular "bütün" yapıldı (süreç 15 GB), GPU kaybı (run_0093).
 /// Windows kart belleğini de süreç commit'ine sayar (heap başına +64 MiB, run_0075); 8 GB kartta
 /// taşmayı da önler. Tavanda yeni heap yapılmaz: karo karşılıksız kalır (sıfır okur), sayılır.
 fn tile_heap_cap() -> u64 {
     static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("VICTORY_TILE_HEAP_CAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2816) << 20)
+    *C.get_or_init(|| std::env::var("VICTORY_TILE_HEAP_CAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20)
 }
 
 fn stream_heap_bytes() -> u64 {
