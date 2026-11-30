@@ -279,3 +279,12 @@ Kanıtlı:
 - Bizim yolumuzdan gelen commit artışı küçük: OpenExistingHeapFromAddress (mem::homes) ~120 MB, gfx::sched::run -> ExecuteCommandLists 193 MB, stream pencere UpdateGpuVirtualAddress ~220 MB.
 - Donma sürüyor: 0231'de 143. saniyede kare süresi 4.7 s.
 Tahmin (doğrulanmadı): sürücünün gönderim (pushbuffer/DMA) belleği; kart sayfalamadan dolayı geride kalınca biten iş geri dönmüyor, sürücü yeni blok açıyor -> büyüme donmanın SONUCU olabilir, sebebi değil. Ayırt etmek için büyük ayırmaların zamanı kart gecikmesiyle yan yana konmalı.
+
+## 01.12 03:00 — Zaman çizelgesi + derin yığın: büyüyen belleğin sahibi kart belleği ayırmaları
+Kanıtlı (yr-1201-0248 zaman, yr-1201-0253 60 çerçeve yığın):
+- Sürücüdeki büyük commit artışları bizim/oyunun kart belleği ayırmalarından: stream::card::make_heap (wire::flusher) 41 x 64 MB = 2.6 GB (+ doku yolu 384 MB), oyunun gfx::dev_create_at kaynakları 172 çağrı 1.7 GB, gfx::sched::run 180 MB. 24 çerçevede yığın sürücü içinde kesiliyordu, bu yüzden "sürücü thread'i" sanıldı.
+- Windows her DEFAULT (kart) heap'i için aynı boyda commit yazıyor (log: "tile heap 64 MiB made: process private +64 MiB"); defterde yazma-birleşik özel bellek olarak görünüyor ama RAM'de değil (3 GB'ın 17 MB'ı). Yani RAM'i yiyen bu değil; commit sınırını yiyen bu.
+- Zaman: 2-15 s açılışta ~3.1 GB; sonra kart rahatken (kart ms ~1) bile 1-2 s'de bir 64 MB. Büyüme donmanın sonucu DEĞİL, öncesinden geliyor.
+- Kartın yerel belleği 30 s'den itibaren ~42 MB/s büyüyor; bütçe 7,249 MB. Donma 115. s'de, yerel 7.08 GB'a gelince başlıyor (kart ms 896, sonra 1904, 7730). Paylaşılan bölüm (PC RAM) açılıştan beri ~4.4-4.6 GB dolu, boş RAM <1 GB -> kartın taşırdığı her şey diske gidiyor.
+- stream tile heap'leri 150 s'de 2.88 GB / 45 heap, hiç geri verilmiyor.
+Sıradaki karar: (a) akış tile heap'lerini kart bütçesine göre sınırla/geri ver (0109'da 1536 sınırı donmayı 5.6 GB'a çekmişti: tek başına yetmez), (b) açılıştan dolu 4.4 GB paylaşılan bölümü küçült (write-only 1.5 + coherent 1.16 + placeholder 0.52 GB havuzları karta açık).

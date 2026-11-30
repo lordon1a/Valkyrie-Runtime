@@ -23,6 +23,7 @@ extern "system" {
     fn LoadLibraryA(name: *const u8) -> usize;
     fn VirtualQuery(addr: usize, info: *mut [usize; 6], len: usize) -> usize;
     fn K32GetProcessMemoryInfo(p: isize, c: *mut [usize; 10], size: u32) -> i32;
+    fn GetTickCount64() -> u64;
 }
 
 const STUB: usize = 24;
@@ -35,7 +36,7 @@ thread_local! {
 }
 
 /// (işlem, koruma, çağıran 1, 2, 3) → (sayı, byte)
-type Key = (&'static str, u32, [usize; 24]);
+type Key = (&'static str, u32, [usize; 60]);
 static SEEN: Mutex<Option<HashMap<Key, (u64, u64)>>> = Mutex::new(None);
 
 fn record(op: &'static str, size: usize, protect: u32) {
@@ -47,8 +48,8 @@ fn record(op: &'static str, size: usize, protect: u32) {
             return;
         }
         // Ham adresler; adlar çıkışta çözülür (kancada kilit almamak için).
-        let mut k = [0usize; 24];
-        unsafe { RtlCaptureStackBackTrace(2, 24, k.as_mut_ptr(), std::ptr::null_mut()) };
+        let mut k = [0usize; 60];
+        unsafe { RtlCaptureStackBackTrace(2, 60, k.as_mut_ptr(), std::ptr::null_mut()) };
         // Asla bekleme: kilit doluysa bu ayırma sayılmaz (döküm sırasında kendi kendini kilitlemesin).
         if let Ok(mut s) = SEEN.try_lock() {
             let e = s.get_or_insert_with(HashMap::new).entry((op, protect, k)).or_insert((0, 0));
@@ -168,6 +169,10 @@ static GEN_CALLS: [AtomicUsize; GEN] = [const { AtomicUsize::new(0) }; GEN];
 static GEN_NAMES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 static GEN_LABEL: [AtomicUsize; GEN] = [const { AtomicUsize::new(0) }; GEN];
 
+static T0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TIMES_AT: AtomicUsize = AtomicUsize::new(0);
+static TIMES: [std::sync::atomic::AtomicU64; 8192] = [const { std::sync::atomic::AtomicU64::new(0) }; 8192];
+
 fn private_now() -> usize {
     let mut c = [0usize; 10];
     c[0] = 80;
@@ -185,6 +190,13 @@ unsafe extern "system" fn gen<const I: usize>(a: usize, b: usize, c: usize, d: u
     let r = f(a, b, c, d);
     let after = private_now();
     if after > before + (4 << 20) {
+        // Zaman çizelgesi: (ms, MiB, çağrı) tek kelimede; kilitsiz halka.
+        let ms = GetTickCount64().saturating_sub(T0.load(Ordering::Relaxed)) as u64;
+        let mib = (((after - before) >> 20) as u64).min(0xffff);
+        let i = TIMES_AT.fetch_add(1, Ordering::Relaxed);
+        if i < TIMES.len() {
+            TIMES[i].store((ms << 32) | (mib << 16) | I as u64, Ordering::Relaxed);
+        }
         let label = GEN_LABEL[I].load(Ordering::Relaxed);
         if label != 0 {
             let op: &'static str = *(label as *const &'static str);
@@ -262,6 +274,20 @@ fn gen_dump() {
     v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let line: Vec<String> = v.iter().take(30).map(|(c, n)| format!("{n} {c}")).collect();
     crate::write_log(format_args!("izle: D3DKMT çağrı sayıları: {}", line.join(", ")));
+    // Saniye başına sürücü çağrılarının commit artışı (MiB) ve sayısı: kart gecikmesiyle yan yana konmak için.
+    let n = TIMES_AT.load(Ordering::Relaxed).min(TIMES.len());
+    let mut per: std::collections::BTreeMap<u64, (u64, u64, u64)> = Default::default();
+    for t in &TIMES[..n] {
+        let w = t.load(Ordering::Relaxed);
+        let (sec, mib) = ((w >> 32) / 1000, (w >> 16) & 0xffff);
+        let e = per.entry(sec).or_default();
+        e.0 += mib;
+        e.1 += 1;
+        e.2 = e.2.max(mib);
+    }
+    for (sec, (mib, k, big)) in per {
+        crate::write_log(format_args!("izle zaman: {sec} s +{mib} MiB {k} çağrı (en büyük {big} MiB)"));
+    }
 }
 
 /// Kancaları kurar. Saplama beklenen biçimde değilse o çağrıyı kancalamaz ve söyler.
@@ -295,6 +321,7 @@ pub fn install() {
         }
         unsafe { patch(at, hook, page + i * 32, i) };
     }
+    T0.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
     hook_all_d3dkmt(w);
     crate::write_log(format_args!("izle: ntdll + win32u bellek kancaları kuruldu"));
 }
@@ -345,7 +372,7 @@ pub(crate) fn dump() {
         let mut who: Vec<String> = k.iter().filter(|&&a| a != 0 && !system_frame(a)).take(4).map(|&a| crate::crash::place(a)).collect();
         // 01.12: yığında bizim/oyunun kodu yoksa (sürücünün kendi thread'i): ham çerçeveler, sistem dahil.
         if who.is_empty() {
-            who = k.iter().filter(|&&a| a != 0).take(10).map(|&a| crate::crash::place(a)).collect();
+            who = k.iter().filter(|&&a| a != 0).take(60).map(|&a| crate::crash::place(a)).collect();
             who.insert(0, "[yalnız sistem çerçeveleri]".into());
         }
         crate::write_log(format_args!("izle {} MiB {n}x {op} protect {protect:#x} <- {}", bytes >> 20, who.join(" <- ")));
