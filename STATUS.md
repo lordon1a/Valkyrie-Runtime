@@ -176,3 +176,10 @@ Kanıtlı:
 - TDR ayarları varsayılan (2 s). foxhound tdr.rs: yavaş dünya karesi için TdrDelay yükseltilir.
 Tahmin: ilk dünya kareleri 2 s'yi aşıyor ve/veya VRAM taşması yavaşlatıyor.
 Sıradaki: Yiğit TdrDelay=60 yapar (sistem ayarı, yeniden başlatma), sonra aynı koşu.
+
+## 30.11 17:45 — TdrDelay 60 + LOADER_WORD=follow
+Kanıtlı:
+- run_0101 (TdrDelay 60): kare 2400'de yükleme görseli tamamen karardı; 160 s'de kart 7.351 / 7.249 MB (bütçe aşıldı), kare 2689'da 15 s takılma, 195 s çökme.
+- run_0102 (VICTORY_LOADER_WORD=follow, tek değişken): 320 s'nin tamamı ayakta. Kare 2700-3600 siyah ekran + sağ altta yükleme simgesi (ikinci yükleme evresi). Yükleyici ilerliyor (gerekli nesne sayıları değişiyor), kelime 89 kez "sığmıyor" diye tutuldu. Kart tepe 7.653 MB, 248 s'de bütçe aşımı olayı ama çökme yok.
+- Son saniyelerde kare medyanı 66 ms, kart 1,9 ms; bizim gfx katmanı kare başına 175 ms (yükleme sırasında darboğaz bizim CPU tarafı).
+Sıradaki: aynı ayarla 600 s.
