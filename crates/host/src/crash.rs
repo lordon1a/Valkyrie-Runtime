@@ -211,6 +211,44 @@ static RDPRU: crate::Counter = crate::Counter::new("host: RDPRU answered with th
 const RAX: usize = 0x78;
 const RDX: usize = 0x88;
 
+/// Teşhis (K1 röntgeni): hangi RIP'ten kaç istisna. Kilitsiz, 128 yuva, doğrusal arama.
+const AMD_SLOTS: usize = 128;
+static AMD_RIP: [std::sync::atomic::AtomicUsize; AMD_SLOTS] = [const { std::sync::atomic::AtomicUsize::new(0) }; AMD_SLOTS];
+static AMD_HITS: [std::sync::atomic::AtomicU64; AMD_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; AMD_SLOTS];
+static AMD_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn amd_count(at: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let start = (at >> 2).wrapping_mul(0x9E37_79B9) % AMD_SLOTS;
+    for i in 0..AMD_SLOTS {
+        let k = (start + i) % AMD_SLOTS;
+        let cur = AMD_RIP[k].load(Relaxed);
+        if cur == at || (cur == 0 && AMD_RIP[k].compare_exchange(0, at, Relaxed, Relaxed).map_or_else(|v| v == at, |_| true)) {
+            AMD_HITS[k].fetch_add(1, Relaxed);
+            return;
+        }
+    }
+    AMD_LOST.fetch_add(1, Relaxed);
+}
+
+/// Çıkışta: her RIP için komut, yer, sayı (en sıcak önce).
+pub(crate) fn amd_dump() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut v: Vec<(u64, usize)> = (0..AMD_SLOTS).filter_map(|k| Some((AMD_HITS[k].load(Relaxed), AMD_RIP[k].load(Relaxed))).filter(|r| r.1 != 0)).collect();
+    v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    crate::write_log(format_args!("amd-rip: {} benzersiz RIP, tabloya sığmayan {}", v.len(), AMD_LOST.load(Relaxed)));
+    for (n, at) in v {
+        let what = match unsafe { rd::<[u8; 3]>(at) } {
+            [0x0f, 0x01, 0xfc] => "CLZERO",
+            [0x0f, 0x01, 0xfa] => "MONITORX",
+            [0x0f, 0x01, 0xfb] => "MWAITX",
+            [0x0f, 0x01, 0xfd] => "RDPRU",
+            _ => "?",
+        };
+        crate::write_log(format_args!("amd-rip {what} {} {n}", place(at)));
+    }
+}
+
 unsafe fn emulate_amd_only(at: usize, ctx: *mut Context) -> bool {
     let c = ctx as usize;
     let (counter, what) = match rd::<[u8; 3]>(at) {
@@ -231,6 +269,7 @@ unsafe fn emulate_amd_only(at: usize, ctx: *mut Context) -> bool {
         _ => return false,
     };
     *((c + RIP) as *mut u64) = (at + 3) as u64;
+    amd_count(at);
     if counter.hit() == 1 {
         log!("host: {what} at {}; emulated and counted", place(at));
     }

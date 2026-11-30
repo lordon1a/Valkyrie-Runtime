@@ -104,6 +104,7 @@ pub fn stop_now(name: &str) -> ! {
 }
 
 pub(crate) fn stop_counts() {
+    crash::amd_dump();
     listen::write();
     verdict::write();
     for (n, c) in counters() {
