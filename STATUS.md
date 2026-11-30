@@ -153,3 +153,12 @@ Kanıtlı:
 - Oyun kapalıyken sistem commit 17,7 GB (sahipsiz 5,4 GB); oyun koşu içinde ~18 GB commit tutuyor (süreç 12,9 + section).
 - run_0094'ün 240 s'yi geçmesi şanstı: aynı ayarla duvar 155 s'de geldi. Kalıcı çözüm bellek: akış havuzu çift kopyası (~3 GB) kapanmalı.
 Sıradaki: VICTORY_MEM_RESIDUE=1 ile karta gönderilen sayfalara işlemci yazması ölçümü (release on send'in 0. adımı).
+
+## 30.11 17:15 — release on send, adım 0: karta gönderilen sayfaya işlemci dokunuyor mu?
+Kanıtlı:
+- run_0096 (VICTORY_MEM_RESIDUE=1, yazma): 22.421 sayfa gönderildi, 589'una (%2,6) sonradan yazıldı. İlk 16 yazanın hepsi exe+0x325079 (`mov [rsi], rax`, vtable yazımı: nesne kurucu/yıkıcı; havuz sayfasında işlemci nesneleri var). 67 s'de exe+0x546a59d erişim ihlali: sayımın kendi korumasından (normal koşuda görülmedi).
+- run_0097 (VICTORY_MEM_RESIDUE=2, okuma+yazma, yeni mod): 20.557 gönderildi; 2.407 okundu (%11,7), 337 yazıldı (%1,6). Dokunulmayan ≈ %87. Bizim kodumuzun gönderilmiş sayfayı okuması 0.
+  Okuyanlar: exe+0x9df92c ('PSIN' başlık sihri), exe+0x4ec5366 ve +0x51e435d (0xa0 adımlı nesne alanları). Yani bazı sayfalar işlemci üst verisi + grafik verisi karışık.
+- PC KORUMA 64,9 s'de kesti (boş commit 301 MB): makine yükü koşudan koşuya değişiyor.
+Sonuç: release on send uygulanabilir. Gönderilen sayfaların ~%87'si bırakılabilir; dokunulanlar karttan geri getirilip "işlemci sayfası" diye işaretlenir. Tahmini kazanç 155 s'de ~2-2,5 GB commit (ölçülmedi).
+Sıradaki: release on send kodu (README §5.4): havuzu sayfa başına section'a bölmek, gönderileni kapatmak, dokununca karttan geri getirmek.

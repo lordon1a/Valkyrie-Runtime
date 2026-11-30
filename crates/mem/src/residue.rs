@@ -5,13 +5,14 @@
 //! page is counted, its writer logged by instruction address (the first sixteen), and the view
 //! made writable again, so the game runs on. Reads pass untouched. A write from our own image
 //! (stream filling a re-used page at the game's address, lane E) is counted apart, not as
-//! residue. Off, the call is a no-op.
+//! residue. Off, the call is a no-op. `VICTORY_MEM_RESIDUE=2` (30.11, release-on-send step 0):
+//! views are made no-access instead, so the first read is counted too (reads and writes apart).
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, Once};
 use windows::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
 use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
-use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE};
+use windows::Win32::System::Memory::{VirtualProtect, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE};
 
 use crate::PAGE;
 
@@ -19,6 +20,8 @@ use crate::PAGE;
 static ARMED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 static SENT: host::Counter = host::Counter::new("mem: residue: graphics pages sent and watched");
 static RESIDUE: host::Counter = host::Counter::new("mem: residue: processor writes to a page after it was sent (pages)");
+static READS: host::Counter = host::Counter::new("mem: residue: processor reads of a page after it was sent (pages, VICTORY_MEM_RESIDUE=2)");
+static OURS_READ: host::Counter = host::Counter::new("mem: residue: our own reads of a sent page (re-sends, conversions: must read the card copy instead)");
 static OURS: host::Counter = host::Counter::new("mem: residue: our own writes to a sent page (stream's requests to the game's address: not residue)");
 
 /// Our own program's image: (base, size). A write from there is ours (stream's DirectStorage
@@ -35,8 +38,17 @@ pub(crate) fn our_image() -> (usize, usize) {
 }
 
 fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_RESIDUE").as_deref() == Ok("1"))
+    mode() != 0
+}
+
+/// 0 off, 1 writes only (read-only views), 2 reads and writes (no-access views).
+fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_MEM_RESIDUE").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// `stream`: the streaming pool's page `index` (`mem::pool_page`) has arrived and its bytes are
@@ -61,7 +73,8 @@ pub(crate) fn arm(views: &[usize]) {
     let mut a = ARMED.lock().unwrap();
     for &va in views {
         let mut old = PAGE_PROTECTION_FLAGS(0);
-        if unsafe { VirtualProtect(va as _, PAGE, PAGE_READONLY, &mut old) }.is_ok() {
+        let guard = if mode() == 2 { PAGE_NOACCESS } else { PAGE_READONLY };
+        if unsafe { VirtualProtect(va as _, PAGE, guard, &mut old) }.is_ok() {
             a.insert(va);
         }
     }
@@ -69,7 +82,8 @@ pub(crate) fn arm(views: &[usize]) {
 
 unsafe extern "system" fn write_hit(p: *mut EXCEPTION_POINTERS) -> i32 {
     let r = unsafe { &*(*p).ExceptionRecord };
-    if r.ExceptionCode != NTSTATUS(EXCEPTION_ACCESS_VIOLATION.0) || r.NumberParameters < 2 || r.ExceptionInformation[0] != 1 {
+    let kind = if r.NumberParameters >= 2 { r.ExceptionInformation[0] } else { 9 };
+    if r.ExceptionCode != NTSTATUS(EXCEPTION_ACCESS_VIOLATION.0) || !(kind == 1 || (kind == 0 && mode() == 2)) {
         return 0; // EXCEPTION_CONTINUE_SEARCH
     }
     let at = r.ExceptionInformation[1];
@@ -85,7 +99,13 @@ unsafe extern "system" fn write_hit(p: *mut EXCEPTION_POINTERS) -> i32 {
     let from = r.ExceptionAddress as u64;
     let (base, size) = our_image();
     if (from as usize).wrapping_sub(base) < size {
-        OURS.hit();
+        if kind == 0 { OURS_READ.hit() } else { OURS.hit() };
+        return -1;
+    }
+    if kind == 0 {
+        if READS.hit() <= 16 {
+            host::log!("mem: residue: processor read at {at:#x} from {from:#x}");
+        }
         return -1;
     }
     if RESIDUE.hit() <= 16 {
