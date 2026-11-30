@@ -127,3 +127,12 @@ Sıradaki: upstream (D33T0X/Native-Runtime, 183 yeni commit) PIX yakalaması / y
 - Kanıtlı: koşu öncesi sistem commit'i 16,1 GB dolu (diğer programlar 11 GB özel + 5 GB sahipsiz); sınır 32,7 GB. Kapanış nedeni sistem commit sınırı.
 - Tahmin: stream'in kart kopyaları (tile heaps) üst sınırsız; doku hem havuzda (PC) hem kartta. Kart kopyalarına tavan / boş heap'leri daha erken bırakmak ana kaldıraç.
 - Araç: araclar/bolgeler.ps1 (sürecin commit bölgeleri, tür/koruma ile).
+
+## 30.11 12:58 — tile heap tavanı + compose
+- Kanıtlı: stream'de geri dönüşüm zaten var (karolar çitten sonra listeye döner, boş heap bırakılır). Büyüyen kalem pencere karoları: 12.544 verildi, 1.381 döndü (havuz baytlarının kart kopyası).
+- Kanıtlı: VICTORY_WINDOW_BUFFER=0 oyunu durdurur (200 s'de 837 kare, run_0076); kullanılamaz.
+- Kanıtlı: VICTORY_TILE_HEAP_CAP_MB eklendi (varsayılan 2816, commit 4568cfc). 1024 ile denendi: 19 heap reddedildi, koşu yine 86 s'de commit'ten kapandı (run_0077). Tavan VRAM koruması, kapanışı çözmüyor.
+- Kanıtlı: koşu sırasında sahipsiz commit 5,2 → 9,9 GB (+4,7 GB, oyunun pagefile section'ları; run_0078). Toplam ayak izi ≈ 15 GB.
+- Kanıtlı: compose yazıldı (compose.rs; düzlem 0 ölçekli alta, düzlem 1 önceden çarpılmış alfa ile üste; VICTORY_COMPOSE=0 kapatır). Menü/yükleme ekranı 4K doğru (run_0079, 1700 sunum birleşti).
+- Kanıtlanmadı: 3D dünya karesi; dünya yüklemesi hâlâ 101 s'de PC KORUMA ile kapanıyor. Windows sayfa dosyasını kendiliğinden büyütüyor (sınır 32,7 → 33,8 GB) ama boş RAM 150 MB'a düşüyor.
+- Geçici yamalar listesi: GECICI_YAMALAR.md (Yiğit'in kuralı: hiçbiri unutulmaz).

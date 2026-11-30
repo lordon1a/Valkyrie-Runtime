@@ -43,6 +43,7 @@ pub(crate) struct Presenter {
     event: HANDLE,
     pub(crate) next: u64,
     shown: (u32, u32),
+    compose: Option<crate::compose::Compose>,
 }
 unsafe impl Send for Presenter {}
 
@@ -102,7 +103,7 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
         let fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         host::log!("gfx: swap chain {}x{} format {} on window {:?}, {BUFFERS} buffers", desc.Width, desc.Height, format.0, hwnd.0);
-        Ok(Presenter { swap, queue, ring, fence, event, next: 0, shown: (desc.Width, desc.Height) })
+        Ok(Presenter { swap, queue, ring, fence, event, next: 0, shown: (desc.Width, desc.Height), compose: None })
     }
 }
 
@@ -162,9 +163,6 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         EMPTY_PRESENTS.hit();
         return S_OK;
     }
-    if n > 1 {
-        host::stop!("gfx: a present of two planes: the compose pass is not written (the first plane shown)", ());
-    }
     // Series S (30.11): iki düzlem geliyor; hangisinin resim taşıdığı teşhis için ilk sunumda ikisi
     // de loglanır. VICTORY_PRESENT_PLANE=<i> gösterilen düzlemi seçer (varsayılan son düzlem: Series S'te 4K UI düzlemi; oyun düzlemi 0 birleştirilmez).
     static PLANES_LOGGED: std::sync::Once = std::sync::Once::new();
@@ -205,23 +203,35 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
     }
     // Behind a held submit (a gate, list slot 74) the present follows it on the queue's worker,
     // with what it needs copied out of the game's call; the game's call returns at once.
+    // Series S: oyun düzlemi 0, arayüz düzleminin altına birleştirilir (compose.rs).
+    let under = if n > 1 && pick == n as usize - 1 && crate::compose::on() {
+        let g = unsafe { &*(planes as *const Plane) };
+        (g.resource_count > 0 && !g.resources.is_null()).then(|| {
+            let gs = unsafe { *g.resources };
+            let gd = unsafe { typed::<ID3D12Resource>(gs).GetDesc() };
+            let gr = if g.source_rects.is_null() { RECT { left: 0, top: 0, right: gd.Width as i32, bottom: gd.Height as i32 } } else { unsafe { *g.source_rects } };
+            (gs as usize, gr)
+        })
+    } else {
+        None
+    };
     if crate::queued_work(queue) {
         let (q, s) = (queue as usize, surface as usize);
         DEFERRED_PRESENTS.hit();
         crate::in_order(queue, false, move || {
-            let hr = present_now(q as *mut c_void, s as *mut c_void, rect, k);
+            let hr = present_now(q as *mut c_void, s as *mut c_void, rect, k, under);
             if hr.is_err() {
                 host::log!("gfx: a present on the queue worker failed {hr:?}");
             }
         });
         return S_OK;
     }
-    present_now(queue, surface, rect, k)
+    present_now(queue, surface, rect, k, under)
 }
 
 static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
 
-fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> HRESULT {
+fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64, under: Option<(usize, RECT)>) -> HRESULT {
     crate::census_presented(surface);
     let res = unsafe { typed::<ID3D12Resource>(surface) };
     let desc = unsafe { res.GetDesc() };
@@ -240,10 +250,26 @@ fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> 
         host::stop!("gfx: a present on a second queue: the swap chain is on the first (shown there)", ());
     }
     let layout = crate::texture_layout(surface).unwrap_or(0);
-    unsafe { show(pr, res, rect, layout, k) }.unwrap_or_else(|e| crate::failed!(e.code()))
+    let under = under.map(|(g, r)| {
+        let gp = g as *mut c_void;
+        (unsafe { typed::<ID3D12Resource>(gp) }.clone(), r, crate::texture_layout(gp).unwrap_or(0))
+    });
+    unsafe { show(pr, res, rect, layout, k, under) }.unwrap_or_else(|e| crate::failed!(e.code()))
 }
 
-unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32, k: u64) -> windows::core::Result<HRESULT> {
+/// A plane to a shader-resource state for the compose pass (`back`: and back to where it was).
+fn plane_barrier(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource, layout: u32, back: bool) -> windows::core::Result<()> {
+    if layout != 0 {
+        let (a, b) = (D3D12_BARRIER_LAYOUT(layout as i32), D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+        if back { src_barrier(list, res, b, a) } else { src_barrier(list, res, a, b) }
+    } else {
+        let (a, b) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        unsafe { list.ResourceBarrier(&[if back { transition(res, b, a) } else { transition(res, a, b) }]) };
+        Ok(())
+    }
+}
+
+unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32, k: u64, under: Option<(ID3D12Resource, RECT, u32)>) -> windows::core::Result<HRESULT> {
     unsafe {
         crate::frames::watch(k);
         let slot = (pr.next % BUFFERS as u64) as usize;
@@ -256,6 +282,47 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         let back: ID3D12Resource = pr.swap.GetBuffer(pr.swap.GetCurrentBackBufferIndex())?;
         alloc.Reset()?;
         list.Reset(alloc, None)?;
+        let back_desc = back.GetDesc();
+        if under.is_some() && pr.compose.is_none() {
+            static TRIED: std::sync::Once = std::sync::Once::new();
+            let mut made = None;
+            let dev = device(pr)?;
+            TRIED.call_once(|| match crate::compose::Compose::new(&dev, back_desc.Format, BUFFERS) {
+                Ok(c) => made = Some(c),
+                Err(e) => host::log!("gfx: compose pass not made: {e} (the UI plane shown alone)"),
+            });
+            pr.compose = made;
+        }
+        if let (Some((game, grect, glayout)), Some(c)) = (under.as_ref(), pr.compose.as_ref()) {
+            let dev = device(pr)?;
+            plane_barrier(list, src, layout, false)?;
+            plane_barrier(list, game, *glayout, false)?;
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            c.draw(&dev, list, slot, &back, (game, *grect), (src, rect));
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let n = host::meter::presents() + 1;
+            let full = RECT { left: 0, top: 0, right: back_desc.Width as i32, bottom: back_desc.Height as i32 };
+            if host::stills::wanted(n) && !crate::lists_left_out() {
+                match read_back(pr, list, &back, full) {
+                    Ok(rb) => host::stills::give(n, Box::new(move || rb.take())),
+                    Err(e) => host::log!("gfx: no read-back for the still at present {n}: {e}"),
+                }
+            }
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+            plane_barrier(list, game, *glayout, true)?;
+            plane_barrier(list, src, layout, true)?;
+            list.Close()?;
+            let q = typed::<ID3D12CommandQueue>(pr.queue);
+            if !crate::lists_left_out() {
+                q.ExecuteCommandLists(&[Some(list.cast()?)]);
+            }
+            let shown = (back_desc.Width as u32, back_desc.Height);
+            if shown != pr.shown {
+                pr.swap.SetSourceSize(shown.0, shown.1)?;
+                pr.shown = shown;
+            }
+            return finish(pr, q, slot, k);
+        }
         // ponytail: the game's surface is taken to be in the common state at its present (theory; the debug layer checks).
         // The surface's layout is the one gfx last put it in (COMMON: the legacy states interoperate).
         let enhanced = layout != 0;
@@ -305,6 +372,13 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
             pr.swap.SetSourceSize(shown.0, shown.1)?;
             pr.shown = shown;
         }
+        finish(pr, q, slot, k)
+    }
+}
+
+/// The flip and the frame's bookkeeping after the list is sent.
+unsafe fn finish(pr: &mut Presenter, q: &ID3D12CommandQueue, slot: usize, k: u64) -> windows::core::Result<HRESULT> {
+    unsafe {
         let hr = {
             let _wait = host::meter::waiting();
             pr.swap.Present(1, DXGI_PRESENT(0))

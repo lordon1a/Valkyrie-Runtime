@@ -30,6 +30,7 @@ mod viewcache;
 mod indirect;
 mod pipelib;
 mod present;
+mod compose;
 mod card;
 mod engine;
 mod later;

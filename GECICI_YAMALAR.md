@@ -24,7 +24,7 @@
 
 ## 4. Asıl performans savaşı dünyada
 Bunlar olmadan açık dünya 10 FPS'in üstüne çıkmaz:
-- 1080p oyun + 4K arayüz birleştirme (`compose`).
+- 1080p oyun + 4K arayüz birleştirme (`compose`): yazıldı (compose.rs, run_0079 menüde doğru). Önceden çarpılmış alfa varsayımı ve 3D dünya karesi henüz doğrulanmadı.
 - 7 sıcak AMD RIP yaması (şimdilik dokunulmuyor).
 - Komut listesi bölünmesinin engellenmesi.
 - Descriptor önbelleği.
