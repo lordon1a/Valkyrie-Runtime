@@ -338,7 +338,34 @@ pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EX
 
 // ---- the 12 imports of xmem.dll (signatures: exe X-70..X-73, B-01.3, B-01.6-8) ----
 
+/// Series S (K1): the game's write-combined boot pool e2 is 1277 MiB on the smaller console and
+/// overflows under the runtime (30.11 run_0031: a 0x60000 allocation, int3 0x142219650). The game
+/// copies its pool row before main (X-170); at the first XMemVirtualAlloc, before the pools are
+/// made, the copy's e2 gets the Series X size (2199 MiB). Not the .rdata row: patching it there
+/// blanked the picture on Series X too (the constant is read elsewhere).
+fn small_e2_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("VICTORY_SERIES_S").as_deref() != Ok("1") || std::env::var("VICTORY_SMALL_E2").as_deref() == Ok("0") {
+            return;
+        }
+        let Some(at) = budget::site("boot_pool_e2") else {
+            host::log!("mem: Series S e2: boot_pool_e2 not in mem.sites.txt (the game's size kept)");
+            return;
+        };
+        let w = unsafe { &*(at as *const std::sync::atomic::AtomicU64) };
+        let now = w.load(std::sync::atomic::Ordering::Relaxed);
+        if now == 0x4fd0_0000 {
+            w.store(0x8970_0000, std::sync::atomic::Ordering::Relaxed);
+            host::log!("mem: Series S: boot pool e2 1277 -> 2199 MiB in the game's copied table (X-170)");
+        } else {
+            host::log!("mem: Series S e2: the copied table holds {:#x}, not 1277 MiB; left as it is", now);
+        }
+    });
+}
+
 pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
+    small_e2_once();
     let from = caller();
     let c = match CLASSES.iter().find(|c| c.ty == ty && c.flags == flags && c.protect == protect) {
         Some(&c) => c,

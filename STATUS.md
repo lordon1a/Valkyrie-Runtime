@@ -103,3 +103,12 @@ Kanıtlı:
 - İki 30 sn Series S koşusu: sahipsiz commit −39 MB ve −20 MB (önce +842..+896). Evsiz GPU adresi 86 = normal koşularla aynı (düğme kapalıyken 864). Tepe süreç belleği 9,85 / 9,75 GB.
 - İkinci koşu 20 sn'de PC KORUMA ile kapandı: önceki koşulardan kalan 13,6 GB sahipsiz commit (yeniden başlatmayla gider).
 Sıradaki: yeniden başlatma; Series S siyah ekran ve Series X karşılaştırması.
+
+## 30.11 11:55 — Siyah ekran: X'teki sebep bulundu ve kaldırıldı; S hâlâ siyah
+Kanıtlı (temiz PC, sızıntı yok: koşudan sonra sahipsiz commit −51 MB):
+- X'te de siyahtı; eski kod ceaac92 de siyah → kod değil ortam. Series S yama dosyası kaldırılınca X'te görüntü geri geldi (300/450. kare, max pixel 249).
+- Tek tek: yalnız `small_pool_e2` (.rdata 0x146186268, küçük satırın e2'si) açıkken X siyah. Satır X'te okunmuyor ama bu sabit bölgesi başka kodlarca da okunuyor olmalı.
+- Düzeltme: e2 yaması .rdata'dan kaldırıldı (yorumlandı); yerine mem ilk XMemVirtualAlloc'ta oyunun kopyaladığı tabloda (0x1471bf9c0, mem.sites.txt boot_pool_e2) 1277→2199 MiB yazar, yalnız VICTORY_SERIES_S=1 (VICTORY_SMALL_E2=0 kapatır).
+- X (fsr + hedef yaması açık): görüntü var. S: 30 sn çökmesiz, 9,84 GB, ama düzlem 0 ve düzlem 1 hâlâ siyah. Hedef yaması S'te gerekli (yoksa int3 0x142473e88).
+Tahmin: S siyahlığının kalan şüphelisi FSR yaması (oyunun kendi ölçekleyicisi, tür 6) ya da S'in iki düzlemli bileşim yolu.
+Sıradaki: upstream (D33T0X/Native-Runtime, 183 yeni commit) PIX yakalaması / yazma izleme araçlarıyla S'te düzlem 0'a kimin yazdığını bulmak.
