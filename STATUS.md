@@ -242,3 +242,12 @@ Kanıtlı:
 Kanıtlı:
 - run_0112 (VICTORY_LOADER_WORD varsayılan, yeni düzeltmelerle): 147 s'de aynı TAKILMA, en az boş RAM 33 MB, kart 6995/7249 MB, PC segmenti 4494 MB.
 - Donma follow'dan bağımsız. Yükleyici yine ~115 s'de başlıyor.
+
+## 01.12 01:35 — ölçüm araçları (olcer.py + ozet.py) ve ilk doğrudan teşhis
+Yeni: `araclar/olcer.py` (kosu.sh her koşuda başlatır; Windows sayaçları saniyede bir: RAM, working set, sayfa giriş/çıkış, kartın yerel/PC belleği, motorlar, disk) ve `araclar/ozet.py <AD> [AD2...]` (zaman çizelgesi, donma penceresi, kural tabanlı tanı, koşu karşılaştırması).
+Kanıtlı (yr-1201-0131, run_0108 ayarları):
+- Daha 10-30 s'de: süreç özel 7-11 GB, working set 3.9 GB, boş RAM 124-845 MB, sayfa girişi 10-79k/s. Oyun en baştan diskle sayfalıyor.
+- Kartın PC belleği (shared) 20. saniyede 4.4 GB ve sabit (açılışta ayrılıyor).
+- Yükleyici 120 s'de başlıyor; 121-128 s sayfa girişi 68-151k/s (disk 270-590 MB/s), kart>1 s ilk 128 s, son kare 144 s.
+- Bizim katman kare süresi 70-120 s'de 79→547 ms, kilit beklemesi 10 s'de 28-53 s: sayfalamanın CPU tarafı.
+Sonuç: donmanın kökü fiziksel RAM yetersizliği → disk sayfalaması. VRAM ve havuz denemeleri bu yüzden sonuç vermedi.

@@ -15,6 +15,11 @@ cd $R
 # Olaylar (bellek eşiği, D3D hatası, GPU kaybı, çökme) anında konsola:
 ( tail -n +1 --pid=$$ -f $R/logs/$AD.stdout 2>/dev/null | grep -a --line-buffered "^OLAY" ) &
 IZLE=$!
+# Dış ölçer (OLCER=0 kapatır): Windows'un sayaçlarıyla saniyede bir RAM, sayfalama, kartın belleği ve
+# motorları -> logs/$AD.olcer.tsv. Süreç çıkınca kendisi biter.
+if [ "${OLCER:-1}" != 0 ]; then
+  python -I /c/CLLL/.calisma/yeni-runtime/araclar/olcer.py "$R/logs/$AD.olcer.tsv" >/dev/null 2>&1 &
+fi
 # Otomatik Enter (OTO_ENTER=0 kapatır): ilk sahne Enter bekler. İlk kare logda görününce
 # K1 profili (30.11): VICTORY_SERIES_S=1 (küçük konsol bütçeleri, sites/host.series-s.patches.txt) ve
 # VICTORY_D3D_DEBUG=0 (debug katmanı kapalı). Geri almak: ek argüman VICTORY_SERIES_S=0 / VICTORY_D3D_DEBUG=1.
