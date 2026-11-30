@@ -261,3 +261,11 @@ Kanıtlı (yr-1201-0146, yr-1201-0151, 150 s, follow):
 - Bizim yaptığımız D3D UPLOAD/READBACK toplam ~0.45 GB (present readback 316 MB, stream buffers 64, tablolar). Yani 4.9 GB yazma-birleşiğin sahibi bizim D3D kaynaklarımız DEĞİL; sürücü (komut tamponları/iç halkalar) ya da oyunun kaydedilmeyen kaynakları.
 - mapped 3,016 MB (bilinmeyen) = mem'in havuz bölüm görünümü olmalı (aynı boy); RAM'de 0.1-0.4 GB.
 Tahmin: yazma-birleşik büyüme sürücünün komut ayırıcı/kopya kuyruğu belleği. Sıradaki ölçüm: VirtualAlloc/MapViewOfFile çağıranını (modül) 0x400 bayrağıyla sayan kanca.
+
+## 01.12 02:20 — Ayırma kancası (izle.rs, RT_ALLOC_STACKS=1) + otomatik Enter düzeltmesi
+Kanıtlı:
+- kosu.sh Enter'ı yalnız ilk 15 s basıyordu; başlık ekranı daha geç geliyor. 0146/0151/0204 az ilerledi (istek 57k/19k, 0138 91k). Düzeltildi: koşu boyunca 2.5 s'de bir; 0209/0212 95k istek.
+- yr-1201-0204 (kanca): 150 s'de sürücü 5,342 D3DKMTCreateAllocation; çağıranlar: oyunun liste sıfırlaması (gfx::list_reset -> gerçek Reset) 1,363, oyunun CreateCommandList'i 620, bizim sched::recording Reset ~700, yığınsız (sürücü thread'leri) ~1,800, stamps 256 (kuruluşta). D3DKMTLock2 ile eşlenen bellek yok denecek kadar az: yazma-birleşik bölgeleri çekirdek CreateAllocation'da eşliyor.
+- A/B (Enter düzgün, 130 s): taban 0209 yazma-birleşik 6.07 GB, VICTORY_OWN_ALLOC=1 0212 5.84 GB (10,559 ayırıcı tekrar kullanıldı). Kendi ayırıcı havuzu bu belleği küçültmüyor -> ayırıcı başına tutulan komut belleği ana sahip DEĞİL.
+- 64-256 MB'lık yazma-birleşik ayırmalar 64 s'de 640 MB, 130 s'de ~2.1 GB (33 ayırma): büyüyen kısım bu.
+Tahmin: büyüyen 64-256 MB yazma-birleşik bloklar sürücünün kendi kopyalama/yerleşim (residency, sayfa tablosu güncelleme, UpdateTileMappings) halkaları; doğrulanmadı.

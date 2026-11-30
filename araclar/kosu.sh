@@ -28,10 +28,14 @@ fi
 # Otomatik Enter (OTO_ENTER=0 kapatır): ilk sahne Enter bekler. İlk kare logda görününce
 # K1 profili (30.11): VICTORY_SERIES_S=1 (küçük konsol bütçeleri, sites/host.series-s.patches.txt) ve
 # VICTORY_D3D_DEBUG=0 (debug katmanı kapalı). Geri almak: ek argüman VICTORY_SERIES_S=0 / VICTORY_D3D_DEBUG=1.
-# 15 s boyunca her 1,5 s'de bir Enter (tuş dosyası: VICTORY_KEYS_FILE, pencere odağı gerekmez).
+# Koşu boyunca 2,5 s'de bir Enter (tuş dosyası: VICTORY_KEYS_FILE, pencere odağı gerekmez).
 if [ "${OTO_ENTER:-1}" != 0 ]; then
   ( until grep -aq "present [1-9]" $R/logs/$AD.log 2>/dev/null; do sleep 0.5 >/dev/null 2>&1; done
-    for i in $(seq 1 10); do echo "Enter:200" >> $R/input/keys.txt; sleep 1.5 >/dev/null 2>&1; done ) >/dev/null 2>&1 &
+    # 01.12: başlık ekranı ilk kareden çok sonra geliyor; 15 s yetmiyordu (0204/0207 yükleyiciye girmedi).
+    # Koşu boyunca 2.5 s'de bir basar (OTO_ENTER_SANIYE ile süre sınırlanır), süreç bitince durur.
+    BIT=$(( $(date +%s) + ${OTO_ENTER_SANIYE:-$SURE} ))
+    while [ $(date +%s) -lt $BIT ]; do echo "Enter:200" >> $R/input/keys.txt; sleep 2.5 >/dev/null 2>&1
+      tasklist //FI "IMAGENAME eq yeni-runtime.exe" 2>/dev/null | grep -qi yeni-runtime || break; done ) >/dev/null 2>&1 &
   ENTER=$!
 fi
 # Dış bekçi (süreç içi bekçi de takılırsa): 3 s'de bir bakar.

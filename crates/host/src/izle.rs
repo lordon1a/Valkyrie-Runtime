@@ -27,7 +27,7 @@ extern "system" {
 const STUB: usize = 24;
 const STUB_BYTES: [u8; 4] = [0x4c, 0x8b, 0xd1, 0xb8];
 
-static TRAMP: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+static TRAMP: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
@@ -127,6 +127,23 @@ unsafe extern "system" fn lock2(a: *mut u8) -> i32 {
     }
     r
 }
+/// Eski kilit yolu (D3DKMT_LOCK: işlemcinin adresi 24. baytta); Lock2 ile aynı sayım.
+unsafe extern "system" fn lock1(a: *mut u8) -> i32 {
+    let f: OneFn = std::mem::transmute(TRAMP[6].load(Ordering::Relaxed));
+    let r = f(a);
+    if r >= 0 && !a.is_null() {
+        let p = *(a.add(24) as *const usize);
+        let mut mbi = [0usize; 6];
+        if p != 0 && VirtualQuery(p, &mut mbi, 48) != 0 {
+            let (base, size) = (mbi[1], mbi[3]);
+            let fresh = LOCKED.try_lock().ok().map(|mut g| g.get_or_insert_with(Default::default).insert(base));
+            if fresh == Some(true) {
+                record("D3DKMTLock (sürücü belleği, işlemciye eşlenen)", size, 0);
+            }
+        }
+    }
+    r
+}
 unsafe extern "system" fn create_alloc(a: *mut u8) -> i32 {
     let f: OneFn = std::mem::transmute(TRAMP[5].load(Ordering::Relaxed));
     let r = f(a);
@@ -160,7 +177,7 @@ pub fn install() {
         unsafe { patch(at, *hook, page + i * 32, i) };
     }
     let w = unsafe { LoadLibraryA(c"win32u.dll".as_ptr().cast()) };
-    for (i, name, hook) in [(4usize, c"NtGdiDdDDILock2", lock2 as usize), (5, c"NtGdiDdDDICreateAllocation", create_alloc as usize)] {
+    for (i, name, hook) in [(4usize, c"NtGdiDdDDILock2", lock2 as usize), (5, c"NtGdiDdDDICreateAllocation", create_alloc as usize), (6, c"NtGdiDdDDILock", lock1 as usize)] {
         let at = if w == 0 { 0 } else { unsafe { GetProcAddress(w, name.as_ptr().cast()) } };
         if at == 0 || unsafe { std::slice::from_raw_parts(at as *const u8, 4) } != STUB_BYTES {
             crate::write_log(format_args!("izle: {} beklenen saplama değil, kancalanmadı", name.to_string_lossy()));
