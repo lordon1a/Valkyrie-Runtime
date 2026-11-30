@@ -120,3 +120,10 @@ Sıradaki: upstream (D33T0X/Native-Runtime, 183 yeni commit) PIX yakalaması / y
 - Tahmin: yükleme sırasındaki +1,9 GB'ın büyük kısmı stream tarafı (pool penceresi dışında 811 MB gelen bayt).
 - Park: oyun düzlemi 0 (1080p) + UI düzlemi 1 birleştirmesi yazılmadı; dünyada oyun görüntüsü için gerekecek.
 - Sıradaki: dünya yüklemesi bellek ölçümü → ≤11 GB → 600 s tekrar.
+
+## 30.11 12:35 — dünya yüklemesinde bellek: büyüyen kalem bulundu
+- Kanıtlı: yükleme sırasında süreç özelinin büyümesi (+1,5 GB / 70 s) yazma-birleştirmeli 64 MB bölgeler (12 → 30). Her stream tile heap'i (DEFAULT, 64 MiB) yapılırken süreç özel commit'i tam +64 MiB artıyor (21/21 ölçüm, run_0075). Windows kart belleğini de süreç commit'ine sayıyor: süreç özel ≈ PC belleği (~7 GB) + kart (~5 GB).
+- Kanıtlı: akış havuzunu 3016 → 2048 MB indirmek (VICTORY_LOW_RAM_POOL_MB=2048) PC tarafını 968 MB düşürdü ama tepe değişmedi (12,8 GB, run_0073): kart tarafı büyümeye devam etti.
+- Kanıtlı: koşu öncesi sistem commit'i 16,1 GB dolu (diğer programlar 11 GB özel + 5 GB sahipsiz); sınır 32,7 GB. Kapanış nedeni sistem commit sınırı.
+- Tahmin: stream'in kart kopyaları (tile heaps) üst sınırsız; doku hem havuzda (PC) hem kartta. Kart kopyalarına tavan / boş heap'leri daha erken bırakmak ana kaldıraç.
+- Araç: araclar/bolgeler.ps1 (sürecin commit bölgeleri, tür/koruma ile).

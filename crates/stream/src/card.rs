@@ -152,8 +152,13 @@ pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> 
         ..Default::default()
     };
     let mut h: Option<ID3D12Heap> = None;
+    let before = mem::private_bytes();
     unsafe { device.CreateHeap(&d, &mut h)? };
     let h = h.unwrap();
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+        host::log!("stream: tile heap {} MiB made: process private {:+} MiB", (tiles * 65536) >> 20, (mem::private_bytes() as i64 - before as i64) >> 20);
+    }
     mem::ledger::heap("stream: tile heaps", &h);
     Ok(h)
 }

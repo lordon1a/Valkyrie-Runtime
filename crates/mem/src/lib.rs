@@ -32,6 +32,17 @@ macro_rules! gap {
 
 mod budget;
 mod lowram;
+
+/// Teşhis (30.11): sürecin özel commit'i (PrivateUsage), bayt.
+pub fn private_bytes() -> u64 {
+    #[repr(C)]
+    struct Pmc { cb: u32, faults: u32, peak_ws: usize, ws: usize, qpp: usize, qp: usize, qnpp: usize, qnp: usize, pagefile: usize, peak_pagefile: usize, private: usize }
+    #[link(name = "kernel32")]
+    extern "system" { fn K32GetProcessMemoryInfo(p: isize, c: *mut Pmc, cb: u32) -> i32; }
+    let mut c: Pmc = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<Pmc>() as u32;
+    if unsafe { K32GetProcessMemoryInfo(-1, &mut c, c.cb) } != 0 { c.private as u64 } else { 0 }
+}
 mod card;
 mod contract;
 mod homes;
