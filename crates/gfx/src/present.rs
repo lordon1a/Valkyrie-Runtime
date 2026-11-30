@@ -165,8 +165,26 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
     if n > 1 {
         host::stop!("gfx: a present of two planes: the compose pass is not written (the first plane shown)", ());
     }
+    // Series S (30.11): iki düzlem geliyor; hangisinin resim taşıdığı teşhis için ilk sunumda ikisi
+    // de loglanır. VICTORY_PRESENT_PLANE=<i> gösterilen düzlemi seçer (varsayılan 0).
+    static PLANES_LOGGED: std::sync::Once = std::sync::Once::new();
+    if n > 1 {
+        PLANES_LOGGED.call_once(|| {
+            for i in 0..n as usize {
+                let q = unsafe { &*(planes.add(i * 0x48) as *const Plane) };
+                if q.resource_count == 0 || q.resources.is_null() {
+                    host::log!("gfx: düzlem {i}: kaynak yok");
+                    continue;
+                }
+                let d = unsafe { typed::<ID3D12Resource>(*q.resources).GetDesc() };
+                let r = if q.source_rects.is_null() { None } else { Some(unsafe { *q.source_rects }) };
+                host::log!("gfx: düzlem {i}: {} kaynak, yüzey {}x{} biçim {}, kaynak dikdörtgeni {:?}, renk uzayı {}", q.resource_count, d.Width, d.Height, d.Format.0, r.map(|r| (r.left, r.top, r.right, r.bottom)), q.color_space);
+            }
+        });
+    }
+    let pick = std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0).min(n - 1) as usize;
     let k = host::frames::present_called();
-    let p = unsafe { &*(planes as *const Plane) };
+    let p = unsafe { &*(planes.add(pick * 0x48) as *const Plane) };
     let surface = unsafe { *p.resources };
     let res = unsafe { typed::<ID3D12Resource>(surface) };
     let desc = unsafe { res.GetDesc() };

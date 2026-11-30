@@ -80,3 +80,17 @@ Kanıtlı: Series S + UPLOAD halkası + düşük RAM ile 205 sn çökmesiz, 30 f
 205 sn'ye kadar 9,8-10,0 GB'ta düz kaldı, kart PC segmenti 5,2-5,4 GB düz. Ekran siyah (çizim yolu; Faz 1b kapsamı dışı).
 Yiğit "ekran siyah, 600 sn'ye gerek var mı" dedi; bellek düzlüğü görüldüğü için durduruldu.
 Sıradaki: siyah ekran (çizim/compose yolu) ve koşular arası commit sızıntısı.
+
+## 30.11 11:30 — Sızıntı kökü ve siyah ekran ayrıştırması
+Kanıtlı (sızıntı):
+- perfinfo.ps1 (GetPerformanceInfo): koşu başına sahipsiz commit +842..+896 MB; KernelPaged/NonPaged ve tutamaç sayısı düz, geride süreç yok.
+- Temiz kapanış (kuyruk boşalt 17-22 ms, swap chain bırak, açılan heap'leri bırak) sızıntıyı DEĞİŞTİRMEDİ (+889, +881).
+- A/B VICTORY_SECTION_HEAPS=0 (bölümler kart için OpenExistingHeapFromFileMapping ile açılmaz): sızıntı +32 MB.
+  Kök: dosya eşlemesinden açılan bölüm heap'leri (ledger: "bölüm (placeholder/parça) 895 MiB, 2 nesne") süreç bitince kernelde kalıyor.
+  O düğme kapalıyken oyun 30 sn çalıştı ama 864 GPU adresi evsiz kaldı: düzeltme değil, yalnız kanıt.
+Kanıtlı (siyah ekran):
+- Series S her koşuda siyah (stills max pixel 0, 1500. kareye kadar); 09:35'teki eski kod da Series S'te siyah (bisect ceaac92) → gerileme değil, S'e özgü.
+- Series X 09:29/09:35'te 300. karede görüntü vardı (tek düzlem 3840x2160). S'te sunum 2 düzlem: 0 = 1920x1080, 1 = 3840x2160; ikisi de siyah (VICTORY_PRESENT_PLANE=1 denendi).
+- TEK_EV=0: siyah (etkisiz). D3D_DEBUG=1: siyah (etkisiz). X şu an sızıntı yüzünden açılışta havuzu alamıyor (yeniden başlatma gerek).
+Tahmin: S'te oyunun kendi ölçekleyicisi (FSR kapalı → tür 6) ya da sahne yüzeyine yazan geçiş bizde yazılmıyor; düzlem yüzeylerini kimin yazdığı ölçülmeli.
+Sıradaki: düzlem 0 yüzeyine yazan liste/geçiş sayacı; sızıntı için bölüm heap'ini dosya eşlemesi yerine başka evle açmak.
