@@ -168,3 +168,11 @@ Kanıtlı (yr-1130-1705, VICTORY_MEM_RESIDUE=2, 69 s): 22.544 sayfa gönderildi;
 Yani gönderimden sonra birkaç saniye bekleyip o sürede dokunulmayanı bırakmak sayfaların ~%87'sini kurtarır; geç dokunuş nadir ama karttan geri getirme yolu şart.
 Sayım koşuları 67-69 s'de çöküyor (exe+0x546a59d yazma, exe+0x3e549ef okuma); normal koşularda yok. Şüphe (kanıtsız): çekirdek yolları (oyunun ReadFile'ı) korunan sayfaya yazınca istisna değil hata dönüyor. Release on send'de bu yol önceden gerçekleştirilecek (bind.rs read_file sarmalayıcısı, dstorage page_bytes).
 Hazır arama: yerel klonlarda (victory*, vw-*, trustno1, alfred) gönderileni bırakan çözüm yok; trustno1 xmem.rs'de "lazy view + materialize" (dokununca gerçek görünüm) var, geri getirme adımında örnek alınacak.
+
+## 30.11 17:35 — run_0100: sayfa dosyası 40 GB (sınır 57 GB)
+Kanıtlı:
+- Commit duvarı kalktı: tepe 30,5 / 57 GB. Koşu 188 s sürdü; kare 1800 kararan yükleme görseli (geçiş başlıyor).
+- 188 s'de GPU KAYBI 0x887A0006 (DEVICE_HUNG, TDR): present 2420'de birkaç saniye takıldı, kart 7.114 / 7.249 MB dolu, süreç özel 15,7 GB.
+- TDR ayarları varsayılan (2 s). foxhound tdr.rs: yavaş dünya karesi için TdrDelay yükseltilir.
+Tahmin: ilk dünya kareleri 2 s'yi aşıyor ve/veya VRAM taşması yavaşlatıyor.
+Sıradaki: Yiğit TdrDelay=60 yapar (sistem ayarı, yeniden başlatma), sonra aynı koşu.
