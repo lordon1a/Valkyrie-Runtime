@@ -49,7 +49,23 @@ struct Section {
     slot: Option<Vec<u32>>,
     /// Mapped at least once (a section is laid out only before its first map).
     mapped: bool,
+    /// Tek Ev (K1): a reserved section (SEC_RESERVE) commits a 64 KiB page at its first map or
+    /// read; one bit per page in the section. None: committed whole (SEC_COMMIT).
+    committed: Option<Vec<u64>>,
 }
+
+/// Tek Ev (K1, 30.11): the streaming pool's 6236 MiB section was committed whole at boot, the
+/// largest single charge on the PC's commit (K1_RONTGEN.md). A section of 1 GiB or more is now
+/// reserved, and each page committed when the game first maps it or mem first reads it; a
+/// section opened as a Direct3D 12 heap is committed whole first. `VICTORY_TEK_EV=0`: the old way.
+pub(crate) fn tek_ev() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEK_EV").as_deref() != Ok("0"))
+}
+const RESERVE_FROM: u64 = 1 << 30;
+static RESERVED_SECTIONS: host::Counter = host::Counter::new("mem: sections reserved, committed page by page at first use (Tek Ev)");
+pub(crate) static PAGES_COMMITTED: host::Counter = host::Counter::new("mem: reserved sections' 64 KiB pages committed at first use (Tek Ev)");
+static COMMIT_REFUSED: host::Counter = host::Counter::new("mem: reserved section pages Windows refused to commit");
 
 const NO_SLOT: u32 = u32::MAX;
 static LAID_OUT: host::Counter = host::Counter::new("mem: pages laid out in their section by the address they are mapped at (the graphics heap)");
@@ -118,8 +134,10 @@ impl Pages {
             }
         };
         let bytes = count * PAGE as u64;
+        let reserve = tek_ev() && bytes >= RESERVE_FROM;
+        let kind = if reserve { SEC_RESERVE } else { SEC_COMMIT };
         let h = unsafe {
-            CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, (bytes >> 32) as u32, bytes as u32, None)
+            CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | kind, (bytes >> 32) as u32, bytes as u32, None)
         };
         let h = match h {
             Ok(h) => h,
@@ -135,7 +153,12 @@ impl Pages {
         if self.sections.len() == self.sections.capacity() {
             crate::GROWTH.hit();
         }
-        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0, slot: None, mapped: false }));
+        if reserve {
+            RESERVED_SECTIONS.hit();
+            host::log!("mem: section of {} MiB reserved (Tek Ev): pages committed at first map or read", bytes >> 20);
+        }
+        let committed = reserve.then(|| vec![0u64; (count as usize).div_ceil(64)]);
+        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0, slot: None, mapped: false, committed }));
         self.by_first.insert(first, id);
         Some((first..first + count).map(|i| i << 4).collect())
     }
@@ -260,7 +283,61 @@ impl Pages {
             }
             s.own = v.Value as usize;
         }
-        Some((s.own + off as usize) as *mut u8)
+        let own = s.own;
+        if !self.commit(id, off, PAGE, own + off as usize) {
+            return None;
+        }
+        Some((own + off as usize) as *mut u8)
+    }
+
+    /// Tek Ev: commit the pages of section `id` from byte `off` for `len` bytes, seen at `va` (a
+    /// view of them), that are not committed yet. True when they are (or the section is whole).
+    fn commit(&mut self, id: usize, off: u64, len: usize, va: usize) -> bool {
+        let Some(bits) = self.sections.get_mut(id).and_then(|s| s.as_mut()).and_then(|s| s.committed.as_mut()) else {
+            return true;
+        };
+        let first = (off / PAGE as u64) as usize;
+        let n = len.div_ceil(PAGE);
+        let mut k = 0;
+        while k < n {
+            let i = first + k;
+            if bits[i / 64] >> (i % 64) & 1 == 1 {
+                k += 1;
+                continue;
+            }
+            // A run of uncommitted pages: one call.
+            let mut m = 1;
+            while k + m < n && bits[(i + m) / 64] >> ((i + m) % 64) & 1 == 0 {
+                m += 1;
+            }
+            if unsafe { VirtualAlloc(Some((va + k * PAGE) as _), m * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                if COMMIT_REFUSED.hit() <= 4 {
+                    host::log!("mem: {} MiB of a reserved section refused at commit: {:?}", (m * PAGE) >> 20, unsafe { GetLastError() });
+                    gozlem::alarm::event("BELLEK", &format!("ayrılmış bölümün {} MiB'ı commit edilemedi", (m * PAGE) >> 20));
+                }
+                return false;
+            }
+            for j in i..i + m {
+                bits[j / 64] |= 1 << (j % 64);
+            }
+            PAGES_COMMITTED.add(m as u64);
+            k += m;
+        }
+        true
+    }
+
+    /// Tek Ev: the whole section committed (before it is opened as a Direct3D 12 heap).
+    pub(crate) fn commit_all(&mut self, id: usize) -> bool {
+        let Some(s) = self.sections.get(id).and_then(|s| s.as_ref()) else { return false };
+        if s.committed.is_none() {
+            return true;
+        }
+        let pages = s.pages;
+        if self.page_bytes(((s.first) << 4) as u64).is_none() {
+            return false;
+        }
+        let own = self.sections[id].as_ref().unwrap().own;
+        self.commit(id, 0, pages as usize * PAGE, own)
     }
 
     pub(crate) fn section_pages(&self, id: usize) -> Option<u64> {
@@ -351,6 +428,9 @@ impl Pages {
                 return (0..len / PAGE).all(|k| self.map_run(va + k * PAGE, PAGE, sec, off + (k * PAGE) as u64, ev));
             }
             host::log!("mem: MapViewOfFile3 at {va:#x} refused: {:?}", unsafe { GetLastError() });
+            return false;
+        }
+        if !self.commit(sec, off, len, va) {
             return false;
         }
         self.views.insert(va, View { len, section: sec, offset: off });

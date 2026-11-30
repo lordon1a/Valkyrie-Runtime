@@ -481,7 +481,11 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
         Home::Placeholder | Home::Part => {
             let (sec, off, left) = crate::state().pages.view_at(va)?;
             let (handle, pages) = {
-                let s = crate::state();
+                let mut s = crate::state();
+                // Tek Ev: a reserved section is committed whole before the card opens it.
+                if !s.pages.commit_all(sec) {
+                    return None;
+                }
                 (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
             };
             let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev, "bölüm (placeholder/parça)")?;

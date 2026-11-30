@@ -152,15 +152,18 @@ pub fn sample() -> String {
         }
     }
     // PC koruması (30.11: commit 65240/65240'a vurdu, oyun çöktü, ardından Windows da düştü):
-    // boş commit < 400 MB ya da boş RAM < 150 MB, 3 örnek üst üste sürerse koşu hemen biter.
+    // boş commit < 400 MB 3 örnek, ya da boş RAM < 50 MB 5 örnek üst üste sürerse koşu hemen biter
+    // (run_0025: açılışta boş RAM 66 MB'a indi ama commit'te 4 GB vardı; PC'yi donduran commit'ti).
     if let Some(m) = sys {
-        static LOW: AtomicU64 = AtomicU64::new(0);
+        static LOW_C: AtomicU64 = AtomicU64::new(0);
+        static LOW_R: AtomicU64 = AtomicU64::new(0);
         static FIRED: AtomicBool = AtomicBool::new(false);
-        let low = mb(m.commit_limit.saturating_sub(m.commit_used)) < 400.0 || mb(m.ram_free) < 150.0;
-        let n = if low { LOW.fetch_add(1, Relaxed) + 1 } else { LOW.store(0, Relaxed); 0 };
-        if n >= 3 && !FIRED.swap(true, Relaxed) {
+        let step = |a: &AtomicU64, low: bool| if low { a.fetch_add(1, Relaxed) + 1 } else { a.store(0, Relaxed); 0 };
+        let nc = step(&LOW_C, mb(m.commit_limit.saturating_sub(m.commit_used)) < 400.0);
+        let nr = step(&LOW_R, mb(m.ram_free) < 50.0);
+        if (nc >= 3 || nr >= 5) && !FIRED.swap(true, Relaxed) {
             let text = format!(
-                "PC KORUMA: 3 s boyunca bellek tükendi (boş commit {:.0} MB, boş RAM {:.0} MB): koşu kapatılıyor",
+                "PC KORUMA: bellek tükendi (boş commit {:.0} MB, boş RAM {:.0} MB): koşu kapatılıyor",
                 mb(m.commit_limit.saturating_sub(m.commit_used)),
                 mb(m.ram_free)
             );

@@ -249,6 +249,65 @@ pub(crate) fn amd_dump() {
     }
 }
 
+static SSE4A: crate::Counter = crate::Counter::new("host: SSE4a INSERTQ/EXTRQ emulated (AMD-only instructions, Intel #UD)");
+/// CONTEXT.Xmm0 (XSAVE_FORMAT inside the context): 16 registers of 16 bytes.
+const XMM0: usize = 0x1a0;
+
+/// SSE4a INSERTQ / EXTRQ (register forms only: they have no memory form). Returns the length.
+/// 30.11: the game reached `insertq xmm0, xmm1, 16, 16` at exe+0x2e7ff1 after loading (run_0024).
+/// The upper quadword is left as it is (AMD: undefined).
+unsafe fn sse4a(at: usize, c: usize) -> Option<usize> {
+    let b = rd::<[u8; 7]>(at);
+    let pre = b[0];
+    if pre != 0x66 && pre != 0xf2 {
+        return None;
+    }
+    let (rex, i) = if (0x40..=0x4f).contains(&b[1]) { (b[1], 2) } else { (0, 1) };
+    if b[i] != 0x0f || (b[i + 1] != 0x78 && b[i + 1] != 0x79) {
+        return None;
+    }
+    let imm = b[i + 1] == 0x78;
+    let modrm = b[i + 2];
+    if modrm >> 6 != 3 {
+        return None;
+    }
+    let reg = (((modrm >> 3) & 7) | ((rex & 4) << 1)) as usize;
+    let rm = ((modrm & 7) | ((rex & 1) << 3)) as usize;
+    let len = i + 3 + if imm { 2 } else { 0 };
+    let x = |n: usize| (c + XMM0 + n * 16) as *mut u64;
+    let (dst, src, bits, idx) = match (pre, imm) {
+        // EXTRQ xmm, imm8, imm8 (66 0F 78 /0)
+        (0x66, true) => {
+            if reg & 7 != 0 {
+                return None;
+            }
+            (rm, rm, b[i + 3] as u32 & 63, b[i + 4] as u32 & 63)
+        }
+        // EXTRQ xmm1, xmm2: length xmm2[5:0], index xmm2[13:8]
+        (0x66, false) => {
+            let k = *x(rm);
+            (reg, reg, (k & 63) as u32, ((k >> 8) & 63) as u32)
+        }
+        // INSERTQ xmm1, xmm2, imm8, imm8 (F2 0F 78 /r)
+        (_, true) => (reg, rm, b[i + 3] as u32 & 63, b[i + 4] as u32 & 63),
+        // INSERTQ xmm1, xmm2: length xmm2[69:64], index xmm2[77:72]
+        (_, false) => {
+            let k = *x(rm).add(1);
+            (reg, rm, (k & 63) as u32, ((k >> 8) & 63) as u32)
+        }
+    };
+    let bits = if bits == 0 { 64 } else { bits };
+    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let d = *x(dst);
+    *x(dst) = if pre == 0x66 {
+        d.checked_shr(idx).unwrap_or(0) & mask
+    } else {
+        let m = mask.checked_shl(idx).unwrap_or(0);
+        (d & !m) | ((*x(src) & mask).checked_shl(idx).unwrap_or(0) & m)
+    };
+    Some(len)
+}
+
 unsafe fn emulate_amd_only(at: usize, ctx: *mut Context) -> bool {
     let c = ctx as usize;
     let (counter, what) = match rd::<[u8; 3]>(at) {
@@ -266,7 +325,15 @@ unsafe fn emulate_amd_only(at: usize, ctx: *mut Context) -> bool {
             *((c + RDX) as *mut u64) = t >> 32;
             (&RDPRU, "RDPRU (MPERF/APERF answered with the TSC)")
         }
-        _ => return false,
+        _ => {
+            let Some(len) = sse4a(at, c) else { return false };
+            *((c + RIP) as *mut u64) = (at + len) as u64;
+            amd_count(at);
+            if SSE4A.hit() == 1 {
+                log!("host: SSE4a INSERTQ/EXTRQ at {}; emulated and counted", place(at));
+            }
+            return true;
+        }
     };
     *((c + RIP) as *mut u64) = (at + 3) as u64;
     amd_count(at);
@@ -536,5 +603,31 @@ mod tests {
             fn GetThreadId(h: isize) -> u32;
         }
         unsafe { GetThreadId(t.as_raw_handle() as isize) }
+    }
+}
+
+#[cfg(test)]
+mod sse4a_tests {
+    fn run(code: &[u8], x0: u64, x1: u64) -> (u64, usize) {
+        let mut ctx = vec![0u8; 1232];
+        let c = ctx.as_mut_ptr() as usize;
+        unsafe {
+            *((c + super::XMM0) as *mut u64) = x0;
+            *((c + super::XMM0 + 16) as *mut u64) = x1;
+            let mut b = code.to_vec();
+            b.resize(16, 0x90);
+            let len = super::sse4a(b.as_ptr() as usize, c).expect("decoded");
+            (*((c + super::XMM0) as *const u64), len)
+        }
+    }
+    #[test]
+    fn insertq_imm_as_the_game_uses_it() {
+        // insertq xmm0, xmm1, 16, 16 (exe+0x2e7ff1)
+        assert_eq!(run(&[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10], 0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd), (0x1111_2222_dddd_4444, 6));
+    }
+    #[test]
+    fn extrq_imm() {
+        // extrq xmm0, 16, 16
+        assert_eq!(run(&[0x66, 0x0f, 0x78, 0xc0, 0x10, 0x10], 0x1111_2222_3333_4444, 0), (0x3333, 6));
     }
 }

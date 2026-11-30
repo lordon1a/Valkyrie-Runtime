@@ -26,3 +26,26 @@
 - watch_addrs.json'daki dört değişkenin adresi bilinmiyor.
 - Çift kopya byte sayacı henüz beslenmiyor (0 B).
 - 2×24 GiB erken rezervasyon, loader_stub.exe ayrımı.
+
+
+## 30.11 10:00 — Faz 1 adım 1 (ölçüm) sonucu
+Kanıtlı:
+- PC 09:39'da donması: oyun sistem commit'ini 65.240/65.240 MB'a (disk belleği tavanı) doldurdu. Artık PC KORUMA var: boş commit <400 MB ya da boş RAM <150 MB 3 s sürerse koşu kendini kapatır (run_0021-0023'te 16-18 s'de çalıştı, PC ayakta).
+- İlk kareden önceki 4,27 GB NON_LOCAL = aynı belleğin D3D heap olarak açılması (write-only 2199 + coherent 1172 + bölüm 895 MiB). Yeni commit DEĞİL (Şart 1 kanıtlandı).
+- Oyun havuzları açılışta tek büyük blok MEM_COMMIT ile istiyor (coherent/write-only type 0x20003000); akış havuzu tek XMemAllocatePhysicalPages (6236 MiB), sonra 25.956 eşleme olayı.
+- Write-combine özel bellek 15 s'de 2,9 GB'a çıkıyor (32/15/30 MB'lık sürücü parçaları); D3D nesne ledger'ında yok, sürücünün kendi içinde.
+- Oyun 17 s'de 450 komut ayırıcı açıp 15 kez sıfırlıyor. Kendi ayırıcılarımız (VICTORY_OWN_ALLOC=1) doğru çalıştı ama WC büyümesini değiştirmedi: varsayılan kapalı.
+- Oyun kapalıyken sistem commit'i 43,2 GB, süreçlerin özel toplamı 15,4 GB: ~28 GB'ın sahibi bilinmiyor. PC 29.11 07:33'ten beri açık.
+Tahmin (kanıtsız): o 28 GB dünkü çökmüş koşulardan sürücüde kalan bölümler olabilir; yeniden başlatma testi gösterir.
+Sıradaki: yeniden başlatma sonrası boş commit ölçümü; sonra mem::ev (akış bölümü SEC_RESERVE + eşlemede commit).
+
+
+## 30.11 10:10 — yeniden başlatma + Faz 1 Tek Ev ilk deneme
+Kanıtlı:
+- Yeniden başlatma: oyun kapalıyken commit 43,2 → 10,3 GB. 33 GB önceki gün çöken koşulardan kalmış. Koşu sonrası commit 10,8 GB'a dönüyor (bugün sızıntı yok).
+- Yeni AMD komutu: SSE4a INSERTQ (exe+0x2e7ff1, f2 0f 78 c1 10 10). INSERTQ/EXTRQ emülasyonu eklendi, birim testli; oyunda bir kez vuruldu ve geçildi.
+- Şimdiki duvar: 19-25 s'de oyunun kendi tuzağı exe+0x72ac, rax=0x8007000E (E_OUTOFMEMORY). Süreç özel 15,7 GB (16 GB RAM'li PC), commit tepede sınırın 1 GB altında, disk belleği büyümesi geç kalıyor.
+- Tek Ev (VICTORY_TEK_EV, varsayılan açık): 6236 MiB akış bölümü SEC_RESERVE + ilk eşlemede commit. Oyun 99.776 sayfanın hepsini hemen eşliyor: tepe değişmedi. Tek etki ilk commit uyarısının 3,2 s → 10,6 s'ye kayması. Geri dönüş (TEK_EV=0) de aynı yerde düşüyor (run_0027 / run_0028).
+- PC KORUMA RAM eşiği 50 MB / 5 s'ye çekildi (150 MB açılışta gereksiz tetikliyordu).
+Tahmin (kanıtsız): E_OUTOFMEMORY sabit büyük disk belleğiyle (min = max) gider; RAM yine dolar ama commit sınırı baştan yüksek olur.
+Sıradaki: Yiğit'in kararı: sabit disk belleği denemesi; yoksa havuzları karta taşıma (VICTORY_MEM_POOL_IN_PC=0, gate5e bekçi riski).
