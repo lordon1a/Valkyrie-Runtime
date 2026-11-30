@@ -60,3 +60,17 @@ Kanıtlı:
 - Sızıntı: oyun kapalıyken commit 19,7 GB, süreçlerin toplamı 11,2 GB → ~8,5 GB sahipsiz (çekirdek havuzları 1,2 GB; açıklanmayan kısım koşu başına ~0,9 GB birikiyor). Yeniden başlatma sonrası 10,3 GB idi.
 Tahmin (kanıtsız): sahipsiz commit sürücünün/DWM'nin bıraktığı paylaşımlı yüzeyler ya da bölümler.
 Sıradaki: yeniden başlatma sonrası temiz 60 sn S ölçümü; WC kaynağı ve çift açılışın gerçek RAM'i.
+
+## 30.11 10:55 — Faz 1b: UPLOAD halkası, gerçek kazanç
+Kanıtlı:
+- Temiz PC'de (commit 8,6 GB) Series S: run_0034 22 sn, tepe 12,0 GB; ölüm oyun listesinin Close'u E_OUTOFMEMORY (exe+0x72ac, vtable +0x48), boş RAM 15 MB.
+- Havuz 3977→2048 MiB (VICTORY_LOW_RAM, nr-chunk-verify'dan taşındı): run_0035 tepe değişmedi (12,0 GB, 20 sn'de havuz daha dolmamış).
+- RT_ALLOC_STACKS (run_0036): sürücü WC belleğinin en büyüğü akışın UPLOAD tamponları, 31×64 MiB = 1984 MiB (begin_wrote yolu).
+  Sebep: tampon geri dönüşü kopya çitinin yanında oyunun tüm listelerinin bitmesini de (card_mark) bekliyordu.
+- Düzeltme (stream/card.rs): staging yalnız kopya kuyruğu okur, kendi gönderiminin çitinde geri döner (retire_up);
+  256 MiB tavan (VICTORY_UPLOAD_RING_MB), dolunca çit beklemesi sayılır (stream: upload ring full ...).
+- run_0037: tepe süreç özel 9,7 GB (12,0'dan), kartın PC segmenti 5,2 GB (7,4'ten); tek 64 MiB tampon yetti.
+  Koşu 19 sn'de PC KORUMA ile kapandı: sistem commit 33,0/33,3 GB (koşular arası sızıntı, oyun kapalıyken 18,4 GB).
+- kosu.sh K1: VICTORY_SERIES_S=1 VICTORY_D3D_DEBUG=0 VICTORY_LOW_RAM=1 (havuz 3016 MiB).
+Tahmin: ayna görünüm aynı bölümün ikinci görünümü, ek RAM değil (yalnız sayfa tabloları); çift açılış DXGI'de iki kez sayılıyor, ek fiziksel sayfa yok (ölçülmedi).
+Sıradaki: yeniden başlatma, ardından 600 sn K1.

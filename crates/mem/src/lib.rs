@@ -31,6 +31,7 @@ macro_rules! gap {
 }
 
 mod budget;
+mod lowram;
 mod card;
 mod contract;
 mod homes;
@@ -749,8 +750,9 @@ macro_rules! export {
 
 type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
 
-static EXPORTS: [host::Export; 15] = [
+static EXPORTS: [host::Export; 16] = [
     // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
+    host::Export { dll: "site", name: "mem_profile_budgets", addr: lowram::profile_written as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
     export!("XMemAlloc", alloc as AllocFn),

@@ -102,8 +102,15 @@ impl Word {
         if !committed(at) {
             return true; // the exe is not mapped yet
         }
+        // The low-RAM word first: once it is set, the word already holds it (`lowram`).
+        let low = crate::lowram::word();
         let word = unsafe { &*(at as *const AtomicU64) };
         let now = word.load(Ordering::Relaxed);
+        if let Some(low) = low.filter(|&l| self.start > l) {
+            // Read between the game's write and low-RAM's: the pool is made at low-RAM's size,
+            // so that is the ceiling, never the game's value.
+            (self.start, self.last) = (low, now);
+        }
         if self.start == 0 {
             if now == 0 {
                 return true; // the game has not written it yet

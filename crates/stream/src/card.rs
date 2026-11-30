@@ -265,6 +265,10 @@ pub struct D3dCard {
     upload_chunks: Vec<(ID3D12Resource, usize)>,
     /// Runs given back once the copy queue passes a value: (value, tiles or uploads, run).
     retire: VecDeque<(u64, gfx::CardMark, bool, Run)>,
+    /// Staging runs given back once the copy queue passes a value: only the copy queue reads
+    /// staging, so no card mark (Faz 1b, 30.11: waiting for the game's lists kept 31 chunks,
+    /// ~2 GB of upload memory, held).
+    retire_up: VecDeque<(u64, Run)>,
     /// Staging runs of uploads dropped unsubmitted.
     orphans: Orphans,
     /// The streaming GPU window as one card buffer (audit A4), once made.
@@ -359,6 +363,17 @@ static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly
 /// for 2 s after.
 pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
+/// The upload ring's cap (Faz 1b): 4 chunks of 64 MiB; `VICTORY_UPLOAD_RING_MB` names it
+/// (0: no cap, chunks made as needed).
+fn upload_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb: u64 = std::env::var("VICTORY_UPLOAD_RING_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256);
+        if mb == 0 { usize::MAX } else { ((mb << 20) / UPLOAD_CHUNK).max(1) as usize }
+    })
+}
+static RING_WAITS: host::Counter = host::Counter::new("stream: upload ring full: waits for the copy queue's fence (VICTORY_UPLOAD_RING_MB)");
+static RING_OVER: host::Counter = host::Counter::new("stream: upload ring full with nothing to wait for: a chunk over the cap made");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
 /// A texture the processor maps: its resource (gfx's), the game's description, and where the
@@ -609,7 +624,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
+        Ok(D3dCard { open: None, batched: 0, open_since: None, device, queue, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), retire_up: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -754,9 +769,37 @@ impl D3dCard {
     fn upload_buffer_now(&mut self, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
         let n = len.max(1);
         let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
-        let (c, start) = match self.uploads.take(n, align) {
+        let mut got = self.uploads.take(n, align);
+        // The ring is full: submit the open batch, wait for the copy queue to pass the oldest
+        // staging run's fence, take its room.
+        while got.is_none() && self.upload_chunks.len() >= upload_cap() {
+            if self.open.is_some() {
+                self.flush()?;
+            }
+            let Some(&(v, _)) = self.retire_up.front() else { break };
+            let t = std::time::Instant::now();
+            RING_WAITS.hit();
+            while unsafe { self.fence.GetCompletedValue() } < v {
+                if t.elapsed() > std::time::Duration::from_secs(5) {
+                    host::log!("stream: upload ring: the copy queue did not pass {v} in 5 s");
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            host::meter::count("stream: upload ring full: microseconds waiting for the copy queue", t.elapsed().as_micros() as u64, false);
+            let before = self.retire_up.len();
+            self.reclaim();
+            got = self.uploads.take(n, align);
+            if self.retire_up.len() == before {
+                break; // nothing came back (the fence did not pass)
+            }
+        }
+        let (c, start) = match got {
             Some(r) => r,
             None => {
+                if self.upload_chunks.len() >= upload_cap() {
+                    RING_OVER.hit();
+                }
                 let size = self.uploads.chunk_for(n);
                 let buf = buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
                 let mut p = std::ptr::null_mut();
@@ -930,6 +973,10 @@ impl D3dCard {
             let (_, _, (c, s, n)) = self.retire_pages.pop_front().unwrap();
             self.page_tiles.give(c, s, n);
         }
+        while self.retire_up.front().is_some_and(|r| r.0 <= done) {
+            let (_, (c, s, n)) = self.retire_up.pop_front().unwrap();
+            self.uploads.give(c, s, n);
+        }
         while self.retire.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
             let (_, _, tile, (c, s, n)) = self.retire.pop_front().unwrap();
             if tile {
@@ -1008,6 +1055,11 @@ impl D3dCard {
     /// is the one just submitted) and the card is past every list of the game's recorded so far
     /// (it may still read the tiles through them).
     fn retire_run(&mut self, tile: bool, run: Run) {
+        if !tile {
+            // The run's copy is in the open batch, signalled at `self.value` by its flush.
+            self.retire_up.push_back((self.value, run));
+            return;
+        }
         self.retire.push_back((self.value + 1, gfx::card_mark(), tile, run));
     }
 

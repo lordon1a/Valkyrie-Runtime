@@ -50,7 +50,7 @@ env RT_IMPORTS='C:\CLLL\.calisma\yeni-runtime\k0_harita\imports.json' RT_WATCH='
     VICTORY_OVERLAY=0 VICTORY_DXC='C:\CLLL\.calisma\xcl_tools\dxc\bin\x64' VICTORY_SHADERS=engine \
     VICTORY_MEM_POOL_IN_PC=1 VICTORY_STREAM_CONVERTER=0 VICTORY_RT_OFF=1 \
     VICTORY_UNWRITTEN=continue VICTORY_MISSING_PROGRAMS=skip \
-    VICTORY_SERIES_S=1 VICTORY_D3D_DEBUG=0 \
+    VICTORY_SERIES_S=1 VICTORY_D3D_DEBUG=0 VICTORY_LOW_RAM=1 \
     VICTORY_KEYS_FILE='C:\CLLL\.calisma\nr-run\input\keys.txt' VICTORY_RUN=$AD \
     "$@" "$EXE" > $R/logs/$AD.stdout 2>&1
 KOD=$?; sleep 1; kill $IZLE ${ENTER:-} $BEKCI 2>/dev/null; pkill -f "tail -n +1 -f $R/logs/$AD.stdout" 2>/dev/null
