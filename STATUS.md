@@ -145,3 +145,11 @@ Sıradaki: upstream (D33T0X/Native-Runtime, 183 yeni commit) PIX yakalaması / y
 - Kanıtlı: run_0094: 242 s, süre doldu (çökme/koruma yok). Tepe süreç 13,8 GB, kart 4,75 GB, en az boş RAM 209 MB; t=100 s sahipsiz commit 9,4 GB (baz 5,1).
 - Kanıtlanmadı: 3D dünya karesi. 240 s'de yükleme döngüsü sürüyor; kare 3600 hâlâ yükleme görseli.
 - Yapılmadı: pencere çift kopyası (Adım 2).
+
+## 30.11 17:05 — run_0095: 600 s dünya denemesi
+Kanıtlı:
+- 155,6 s'de PC KORUMA kesti; bu sefer gerçek: sistem commit 35.498 / 35.843 MB (sınır büyüdü ve yine doldu), en az boş RAM 28 MB. Kare 2830.
+- Süreç özel tepe 12,9 GB, kart 4,72 GB. Kare 1800 hâlâ yükleme görseli. 3D kare yok.
+- Oyun kapalıyken sistem commit 17,7 GB (sahipsiz 5,4 GB); oyun koşu içinde ~18 GB commit tutuyor (süreç 12,9 + section).
+- run_0094'ün 240 s'yi geçmesi şanstı: aynı ayarla duvar 155 s'de geldi. Kalıcı çözüm bellek: akış havuzu çift kopyası (~3 GB) kapanmalı.
+Sıradaki: VICTORY_MEM_RESIDUE=1 ile karta gönderilen sayfalara işlemci yazması ölçümü (release on send'in 0. adımı).
