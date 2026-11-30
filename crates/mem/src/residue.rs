@@ -8,7 +8,8 @@
 //! residue. Off, the call is a no-op. `VICTORY_MEM_RESIDUE=2` (30.11, release-on-send step 0):
 //! views are made no-access instead, so the first read is counted too (reads and writes apart).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::time::Instant;
 use std::sync::{Mutex, Once};
 use windows::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
 use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
@@ -17,7 +18,15 @@ use windows::Win32::System::Memory::{VirtualProtect, PAGE_NOACCESS, PAGE_PROTECT
 use crate::PAGE;
 
 /// The views made read-only, by address (each one page long).
-static ARMED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+static ARMED: Mutex<BTreeMap<usize, Instant>> = Mutex::new(BTreeMap::new());
+/// Release-on-send step 0: how long after its send a page is first touched (reads and writes).
+static AFTER: [host::Counter; 5] = [
+    host::Counter::new("mem: residue: first touch under 1 s after the send"),
+    host::Counter::new("mem: residue: first touch 1-5 s after the send"),
+    host::Counter::new("mem: residue: first touch 5-30 s after the send"),
+    host::Counter::new("mem: residue: first touch 30-120 s after the send"),
+    host::Counter::new("mem: residue: first touch over 120 s after the send"),
+];
 static SENT: host::Counter = host::Counter::new("mem: residue: graphics pages sent and watched");
 static RESIDUE: host::Counter = host::Counter::new("mem: residue: processor writes to a page after it was sent (pages)");
 static READS: host::Counter = host::Counter::new("mem: residue: processor reads of a page after it was sent (pages, VICTORY_MEM_RESIDUE=2)");
@@ -71,11 +80,12 @@ pub(crate) fn arm(views: &[usize]) {
         AddVectoredExceptionHandler(1, Some(write_hit));
     });
     let mut a = ARMED.lock().unwrap();
+    let now = Instant::now();
     for &va in views {
         let mut old = PAGE_PROTECTION_FLAGS(0);
         let guard = if mode() == 2 { PAGE_NOACCESS } else { PAGE_READONLY };
         if unsafe { VirtualProtect(va as _, PAGE, guard, &mut old) }.is_ok() {
-            a.insert(va);
+            a.insert(va, now);
         }
     }
 }
@@ -90,10 +100,10 @@ unsafe extern "system" fn write_hit(p: *mut EXCEPTION_POINTERS) -> i32 {
     let view = at & !(PAGE - 1);
     // ponytail: one lock over every armed view; per-view state if the census itself shows as slow.
     let Ok(mut a) = ARMED.lock() else { return 0 };
-    if !a.remove(&view) {
-        return 0;
-    }
+    let Some(sent) = a.remove(&view) else { return 0 };
     drop(a);
+    let ms = sent.elapsed().as_millis();
+    AFTER[match ms { 0..1000 => 0, 1000..5000 => 1, 5000..30000 => 2, 30000..120000 => 3, _ => 4 }].hit();
     let mut old = PAGE_PROTECTION_FLAGS(0);
     let _ = unsafe { VirtualProtect(view as _, PAGE, PAGE_READWRITE, &mut old) };
     let from = r.ExceptionAddress as u64;

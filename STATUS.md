@@ -162,3 +162,9 @@ Kanıtlı:
 - PC KORUMA 64,9 s'de kesti (boş commit 301 MB): makine yükü koşudan koşuya değişiyor.
 Sonuç: release on send uygulanabilir. Gönderilen sayfaların ~%87'si bırakılabilir; dokunulanlar karttan geri getirilip "işlemci sayfası" diye işaretlenir. Tahmini kazanç 155 s'de ~2-2,5 GB commit (ölçülmedi).
 Sıradaki: release on send kodu (README §5.4): havuzu sayfa başına section'a bölmek, gönderileni kapatmak, dokununca karttan geri getirmek.
+
+## 30.11 17:30 — release on send, adım 0b: dokunma ne kadar sonra?
+Kanıtlı (yr-1130-1705, VICTORY_MEM_RESIDUE=2, 69 s): 22.544 sayfa gönderildi; ilk dokunuşların 2.876'sı < 1 s, 22'si 1-5 s, 16'sı 5-30 s, sonrası 0.
+Yani gönderimden sonra birkaç saniye bekleyip o sürede dokunulmayanı bırakmak sayfaların ~%87'sini kurtarır; geç dokunuş nadir ama karttan geri getirme yolu şart.
+Sayım koşuları 67-69 s'de çöküyor (exe+0x546a59d yazma, exe+0x3e549ef okuma); normal koşularda yok. Şüphe (kanıtsız): çekirdek yolları (oyunun ReadFile'ı) korunan sayfaya yazınca istisna değil hata dönüyor. Release on send'de bu yol önceden gerçekleştirilecek (bind.rs read_file sarmalayıcısı, dstorage page_bytes).
+Hazır arama: yerel klonlarda (victory*, vw-*, trustno1, alfred) gönderileni bırakan çözüm yok; trustno1 xmem.rs'de "lazy view + materialize" (dokununca gerçek görünüm) var, geri getirme adımında örnek alınacak.
