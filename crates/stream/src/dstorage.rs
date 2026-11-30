@@ -629,7 +629,16 @@ enum Job {
 /// Runs `f` on a stream worker.
 pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
     let w = workers();
-    w.jobs.lock().unwrap().push_back(Job::Task(f));
+    let len = {
+        let mut q = w.jobs.lock().unwrap();
+        q.push_back(Job::Task(f));
+        q.len()
+    };
+    let max = TASKS_QUEUED_MAX.fetch_max(len, Ordering::Relaxed);
+    if len > max && len.is_power_of_two() && len >= 256 {
+        TASKS_QUEUED_LOG.hit();
+        host::log!("stream: worker queue reached {len} jobs");
+    }
     w.ready.notify_one();
 }
 
@@ -646,13 +655,31 @@ static TASKS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// workers run tasks.
 fn next_job(q: &mut VecDeque<Job>, n: usize) -> Option<Job> {
     let k = q.iter().position(|j| matches!(j, Job::Request { .. }));
-    let k = k.or_else(|| (!q.is_empty() && TASKS_RUNNING.load(Ordering::Relaxed) < (n / 2).max(1)).then_some(0))?;
+    let k = k.or_else(|| (!q.is_empty() && TASKS_RUNNING.load(Ordering::Relaxed) < task_limit(n)).then_some(0))?;
     let j = q.remove(k)?;
     if matches!(j, Job::Task(_)) {
         TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
     }
     Some(j)
 }
+
+/// How many workers may run stream tasks at once. Default half (as before). run_0103 ended with
+/// 55,072 conversion tasks queued and run_0104 with 9,288, while decoding kept the workers ~2 %
+/// busy (27.8 s of 1,450 s): `VICTORY_STREAM_TASKS=<n>` (capped at workers - 1, so one stays for
+/// requests) lets more of them convert.
+fn task_limit(n: usize) -> usize {
+    static L: OnceLock<usize> = OnceLock::new();
+    *L.get_or_init(|| {
+        let want = std::env::var("VICTORY_STREAM_TASKS").ok().and_then(|v| v.parse::<usize>().ok());
+        let l = want.map_or((n / 2).max(1), |w| w.clamp(1, n.saturating_sub(1).max(1)));
+        host::log!("stream: {l} of {n} workers may run stream tasks (VICTORY_STREAM_TASKS)");
+        l
+    })
+}
+static TASK_US: host::Counter = host::Counter::new("stream: microseconds in stream tasks (conversions), all workers");
+static TASKS_DONE: host::Counter = host::Counter::new("stream: stream tasks run");
+static TASKS_QUEUED_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TASKS_QUEUED_LOG: host::Counter = host::Counter::new("stream: task queue length passed a new power of two (logged)");
 
 static WORKERS: OnceLock<&'static Workers> = OnceLock::new();
 /// Each worker's job now: (its queue's order, sequence, since); queue 0 a stream task.
@@ -765,9 +792,12 @@ fn workers() -> &'static Workers {
                         let (seq, req, order, log) = match job {
                             Job::Request { seq, req, order, log } => (seq, req, order, log),
                             Job::Task(f) => {
+                                let t0 = std::time::Instant::now();
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                                     PANICKED.hit();
                                 }
+                                TASK_US.add(t0.elapsed().as_micros() as u64);
+                                TASKS_DONE.hit();
                                 if let Some(slot) = RUNNING.get(k) {
                                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 }

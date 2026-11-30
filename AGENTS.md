@@ -16,6 +16,9 @@ Binding for every agent (Claude, Codex, Gemini, others) and every human. Read th
    - `native-runtime`, `native-runtime-notes`
    - **`foxhound`** (readmet3xt-lab/foxhound, important): a VIctory fork that plays the world on RTX. It has a
      Series S profile with a VRAM limit and on-demand texture detail.
+   - **`vktory`** (vktory6/VKtory, important): a VIctory fork on Linux + AMD with a direct Vulkan backend. Its
+     `umem` makes all title memory GPU memory at the title's addresses (full One Home). Not portable to Windows,
+     but read its `docs/learnings/` and `docs/ROADMAP.md` for principles and measured fixes.
 
    Then check GitHub forks. Reuse and adapt (licence-compatible), and name the source in the commit.
 

@@ -198,3 +198,11 @@ Kanıtlı:
 - run_0104 150 s temiz. AMD istisnası: 3 (INSERTQ); önce ~57k/s (run_0103 amd-rip ~28 M / 498 s).
 - 145 s'de kare 3342 (run_0103: 2768) → +%21 kare.
 - Yükleyici hâlâ 115 s'de başlamamış (required 0/13/0) — giriş gecikmesinin ana sebebi AMD değil.
+
+## 30.11 18:15 — dönüştürme kuyruğu (run_0104 / run_0105)
+Kanıtlı:
+- Okuma+zlib darboğaz değil: 10 worker, decode 27.8 s CPU / 145 s (~%2 meşgul); akış ~25-40 MB/s.
+- Doku dönüştürme görevleri yığılıyor: çıkışta kuyruk run_0103 55,072, run_0104 9,288.
+- run_0105 (VICTORY_STREAM_TASKS=9, tek değişken): daha kötü. 145 s'de kare 2720 (run_0104: 3342), istek 51k (74k), kuyruk yine 10,362.
+- Görev başına ortalama 2.7 ms (160 s / 59,821); 9 worker ortalama ~1.2'si dolu iken kuyruk büyüyor → görevler CPU değil kilit/bekleme bağlı (tahmin, ölçülecek).
+Sıradaki: dönüştürme görevinin içinde kilit bekleme süresini ölç (pool kilidi, kopya kuyruğu).
