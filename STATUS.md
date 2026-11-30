@@ -74,3 +74,9 @@ Kanıtlı:
 - kosu.sh K1: VICTORY_SERIES_S=1 VICTORY_D3D_DEBUG=0 VICTORY_LOW_RAM=1 (havuz 3016 MiB).
 Tahmin: ayna görünüm aynı bölümün ikinci görünümü, ek RAM değil (yalnız sayfa tabloları); çift açılış DXGI'de iki kez sayılıyor, ek fiziksel sayfa yok (ölçülmedi).
 Sıradaki: yeniden başlatma, ardından 600 sn K1.
+
+## 30.11 11:02 — K1 uzun koşu (run_0038), 205 sn'de elle durduruldu
+Kanıtlı: Series S + UPLOAD halkası + düşük RAM ile 205 sn çökmesiz, 30 fps tempo; süreç özel 21 sn'de 9,7 GB'a çıkıp
+205 sn'ye kadar 9,8-10,0 GB'ta düz kaldı, kart PC segmenti 5,2-5,4 GB düz. Ekran siyah (çizim yolu; Faz 1b kapsamı dışı).
+Yiğit "ekran siyah, 600 sn'ye gerek var mı" dedi; bellek düzlüğü görüldüğü için durduruldu.
+Sıradaki: siyah ekran (çizim/compose yolu) ve koşular arası commit sızıntısı.
