@@ -126,6 +126,7 @@ def main():
         com_priv = sum(x["commit"] for x in g.values() if x["type"] == "PRIVATE")
         log.append(f"t={a - t0:.1f}s private_usage={pu / MB:.0f} MB ws={ws / MB:.0f} MB commit_private_walk={com_priv / MB:.0f} MB groups={len(g)} walk={took:.1f}s")
         last = (a - t0, pu, g)
+        write(os.path.join(out, f"rontgen_t{int(a - t0):03d}.tsv"), g)
         if peak is None or pu >= peak[1]:
             peak = last
             write(os.path.join(out, "rontgen_tepe.tsv"), g)

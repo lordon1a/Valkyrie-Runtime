@@ -158,6 +158,10 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         }
         crate::residency::pressure(info.CurrentUsage, info.Budget);
         gozlem::frame::FRAMES.set_vram(info.CurrentUsage, info.Budget);
+        let mut shared_now = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared_now) }.is_ok() {
+            gozlem::alarm::set_shared(shared_now.CurrentUsage);
+        }
         let kept = sites.is_some_and(|(at, total)| word.keep(at, total, &info));
         let held = sites.filter(|_| word.start != 0).map(|(_, total)| unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed));
         let w = (kept || word.stopped).then_some((word.last, word.start, held.unwrap_or(0)));

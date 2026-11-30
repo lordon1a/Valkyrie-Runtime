@@ -91,6 +91,7 @@ pub(crate) fn constants(list: *mut c_void, st: &mut DrawState, s2: u32, v0_bias:
         let mut r: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) }.ok()?;
         let r = r?;
+        mem::ledger::resource("gfx: draw constants pages", &r);
         let mut p = std::ptr::null_mut();
         unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
         let gpu = unsafe { r.GetGPUVirtualAddress() };

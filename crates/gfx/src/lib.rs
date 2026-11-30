@@ -5873,6 +5873,7 @@ unsafe extern "system" fn list_allocate(this: *mut c_void, bytes: u32, align: u3
                 host::log!("gfx: list slot 148: an upload buffer of {len} bytes refused");
                 return std::ptr::null_mut();
             };
+            mem::ledger::resource("gfx: list slot 148 upload chunks", &r);
             let mut p = std::ptr::null_mut();
             if unsafe { r.Map(0, Some(&D3D12_RANGE::default()), Some(&mut p)) }.is_err() {
                 return std::ptr::null_mut();

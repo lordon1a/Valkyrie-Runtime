@@ -16,6 +16,7 @@ pub mod archlog;
 mod bind;
 pub mod contract;
 mod crash;
+pub mod izle;
 pub use crash::{callers, on_trap, STALL_HOOK};
 pub use bind::{exe_base, FREE_HOOK};
 mod listen;
@@ -105,6 +106,8 @@ pub fn stop_now(name: &str) -> ! {
 
 pub(crate) fn stop_counts() {
     crash::amd_dump();
+    bind::alloc_dump();
+    izle::dump();
     listen::write();
     verdict::write();
     for (n, c) in counters() {
@@ -115,6 +118,20 @@ pub(crate) fn stop_counts() {
 /// End the process at once. Not `process::exit`: once game code has run, the shared C
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
+    // Tek giriş: iki çıkış yolu (ör. süre doldu + çökme) aynı anda gelirse ikincisi bekler;
+    // yoksa biri süreci sonlandırırken öbürü raporu yazıyor olur (run_0011).
+    static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    // Bekçi: çıkış 20 s'de bitmezse (bir kilit, takılan bir döküm) süreç yine kapanır.
+    let _ = std::thread::Builder::new().name("cikis-bekcisi".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        write_log(format_args!("TAKILMA çıkış 20 s'de bitmedi: süreç zorla kapatılıyor (kod {code})"));
+        unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
+    });
     listen::write();
     verdict::write();
     meter::scorecard();

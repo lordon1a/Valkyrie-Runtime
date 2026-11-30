@@ -13,8 +13,32 @@ AD=yr-$(date +%m%d-%H%M)
 cd $R
 : > $R/logs/$AD.stdout
 # Olaylar (bellek eşiği, D3D hatası, GPU kaybı, çökme) anında konsola:
-( tail -n +1 -f $R/logs/$AD.stdout | grep -a --line-buffered "^OLAY" ) &
+( tail -n +1 --pid=$$ -f $R/logs/$AD.stdout 2>/dev/null | grep -a --line-buffered "^OLAY" ) &
 IZLE=$!
+# Otomatik Enter (OTO_ENTER=0 kapatır): ilk sahne Enter bekler. İlk kare logda görününce
+# 15 s boyunca her 1,5 s'de bir Enter (tuş dosyası: VICTORY_KEYS_FILE, pencere odağı gerekmez).
+if [ "${OTO_ENTER:-1}" != 0 ]; then
+  ( until grep -aq "present [1-9]" $R/logs/$AD.log 2>/dev/null; do sleep 0.5 >/dev/null 2>&1; done
+    for i in $(seq 1 10); do echo "Enter:200" >> $R/input/keys.txt; sleep 1.5 >/dev/null 2>&1; done ) >/dev/null 2>&1 &
+  ENTER=$!
+fi
+# Dış bekçi (süreç içi bekçi de takılırsa): 3 s'de bir bakar.
+# - heartbeat.log 25 s'dir değişmediyse (kalp atışı thread'i bile durmuş) ya da süre + 40 s geçtiyse: zorla kapat.
+BASLA=$(date +%s); ONCEKI=$(ls -d $R/run_* 2>/dev/null | tail -1)
+( while sleep 3 >/dev/null 2>&1; do
+    tasklist //FI "IMAGENAME eq yeni-runtime.exe" 2>/dev/null | grep -qi yeni-runtime || { [ $(( $(date +%s) - BASLA )) -gt 20 ] && break; continue; }
+    D=$(ls -d $R/run_* 2>/dev/null | tail -1); NEDEN=""
+    if [ -n "$D" ] && [ "$D" != "$ONCEKI" ] && [ -f $D/heartbeat.log ]; then
+      YAS=$(( $(date +%s) - $(stat -c %Y $D/heartbeat.log) )); [ $YAS -gt 25 ] && NEDEN="kalp atışı $YAS s'dir yok"
+    fi
+    [ $(( $(date +%s) - BASLA )) -gt $((SURE + 40)) ] && NEDEN="süre + 40 s geçti"
+    if [ -n "$NEDEN" ]; then
+      echo "OLAY [TAKILMA] dış bekçi: $NEDEN, süreç zorla kapatıldı" | tee -a $R/logs/$AD.stdout ${D:+$D/olaylar.log} >/dev/null
+      echo "OLAY [TAKILMA] dış bekçi: $NEDEN, süreç zorla kapatıldı"
+      taskkill //F //IM yeni-runtime.exe >/dev/null 2>&1; break
+    fi
+  done ) &
+BEKCI=$!
 env RT_IMPORTS='C:\CLLL\.calisma\yeni-runtime\k0_harita\imports.json' RT_WATCH='C:\CLLL\.calisma\yeni-runtime\k0_harita\watch_addrs.json' \
     RT_RUNS='C:\CLLL\.calisma\nr-run' RT_GATE=K1 RT_VARIABLE="$DEGISKEN" RT_RUN_SECONDS="$SURE" \
     VICTORY_GAME='C:\Users\lordo\Downloads\GTA6.Xbox.v1.0.2.1' \
@@ -26,6 +50,6 @@ env RT_IMPORTS='C:\CLLL\.calisma\yeni-runtime\k0_harita\imports.json' RT_WATCH='
     VICTORY_UNWRITTEN=continue VICTORY_MISSING_PROGRAMS=skip \
     VICTORY_KEYS_FILE='C:\CLLL\.calisma\nr-run\input\keys.txt' VICTORY_RUN=$AD \
     "$@" "$EXE" > $R/logs/$AD.stdout 2>&1
-KOD=$?; sleep 1; kill $IZLE 2>/dev/null; pkill -f "tail -n +1 -f $R/logs/$AD.stdout" 2>/dev/null
+KOD=$?; sleep 1; kill $IZLE ${ENTER:-} $BEKCI 2>/dev/null; pkill -f "tail -n +1 -f $R/logs/$AD.stdout" 2>/dev/null
 echo "kapandı exit $KOD ($AD)"
 grep -aE "^(STOP|CRASH|PANIC)|panicked at|gozlem: rapor" $R/logs/$AD.log | cut -c1-250 | head -8

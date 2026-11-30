@@ -47,6 +47,7 @@ struct ReportJson<'a> {
     game_vars: Vec<(String, crate::watch::Reading)>,
     frame: crate::frame::Report,
     alarm: crate::alarm::Report,
+    dumps: Vec<(String, Vec<String>)>,
 }
 
 fn next_number(root: &Path) -> u32 {
@@ -130,6 +131,7 @@ impl Run {
             game_vars: self.watcher.read_all(),
             frame: FRAMES.report(),
             alarm: crate::alarm::report(),
+            dumps: crate::alarm::dumps(),
         };
         let json = serde_json::to_string_pretty(&r).map_err(std::io::Error::other)?;
         std::fs::write(self.dir.join("report.json"), json)?;
@@ -181,13 +183,14 @@ fn markdown(r: &ReportJson) -> String {
     );
     let p = &r.alarm.peaks;
     s.push_str(&format!(
-        "- Tepe Bellek (dış ölçü): süreç özel={}, sistem commit={} / {}, en az boş RAM={}, kart={} / {}\n",
+        "- Tepe Bellek (dış ölçü): süreç özel={}, sistem commit={} / {}, en az boş RAM={}, kart={} / {}, kartın PC segmenti={}\n",
         opt(p.private_mb, " MB"),
         opt(p.commit_used_mb, " MB"),
         opt(p.commit_limit_mb, " MB"),
         opt(p.ram_free_min_mb, " MB"),
         opt(p.vram_used_mb, " MB"),
         opt(p.vram_budget_mb, " MB"),
+        opt(p.shared_mb, " MB"),
     ));
     match r.alarm.events.first() {
         Some(e) => s.push_str(&format!("- İlk Olay (kök neden adayı): t={:.1}s kare={} [{}] {}\n", e.t_s, e.frames, e.kind, e.text)),
@@ -197,6 +200,12 @@ fn markdown(r: &ReportJson) -> String {
         s.push_str("\n## Olaylar (sırayla)\n");
         for e in &r.alarm.events {
             s.push_str(&format!("- t={:.1}s kare={} [{}] {}\n", e.t_s, e.frames, e.kind, e.text));
+        }
+    }
+    for (name, lines) in &r.dumps {
+        s.push_str(&format!("\n## {name}\n"));
+        for l in lines {
+            s.push_str(&format!("- {l}\n"));
         }
     }
     s.push_str(&format!(

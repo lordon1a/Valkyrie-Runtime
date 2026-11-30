@@ -1022,6 +1022,7 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateSemaphoreExW", || crate::waits::create_semaphore_ex_w as *const () as usize),
     ("CreateMutexA", || crate::waits::create_mutex_a as *const () as usize),
     ("VirtualFree", || virtual_free as *const () as usize),
+    ("VirtualAlloc", || virtual_alloc as *const () as usize),
     ("LoadLibraryExW", || load_library_ex_w as *const () as usize),
     ("LoadLibraryExA", || load_library_ex_a as *const () as usize),
     ("LoadLibraryW", || load_library_w as *const () as usize),
@@ -1539,6 +1540,48 @@ unsafe extern "system" fn virtual_free(addr: usize, size: usize, kind: u32) -> i
     }
     VirtualFree(addr, size, kind)
 }
+/// Teşhis (K1 röntgeni): oyunun ve DLL'lerinin VirtualAlloc'u, Windows'a geçmeden önce çağıran
+/// iki çerçeveyle sayılır (1 MiB ve üstü). Davranış aynı: aynı argümanlar Windows'a gider.
+type AllocKey = (usize, usize, u32, u32);
+static ALLOC_SEEN: Mutex<Option<std::collections::HashMap<AllocKey, (u64, u64)>>> = Mutex::new(None);
+unsafe extern "system" fn virtual_alloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
+        fn RtlCaptureStackBackTrace(skip: u32, n: u32, out: *mut usize, hash: *mut u32) -> u16;
+    }
+    let p = VirtualAlloc(addr, size, kind, protect);
+    if size >= 1 << 20 && p != 0 {
+        let mut f = [0usize; 3];
+        let got = RtlCaptureStackBackTrace(1, 3, f.as_mut_ptr(), std::ptr::null_mut()) as usize;
+        let key = (f[0], if got > 1 { f[1] } else { 0 }, kind, protect);
+        let mut g = ALLOC_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let e = g.get_or_insert_with(Default::default).entry(key).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += size as u64;
+    }
+    p
+}
+
+/// Çıkışta: büyük VirtualAlloc'lar, çağıran yere göre, byte'a göre sıralı.
+pub(crate) fn alloc_dump() {
+    let g = ALLOC_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_ref() else {
+        crate::write_log(format_args!("alloc-iz: oyunun VirtualAlloc'u 1 MiB üstü hiç çağrılmadı"));
+        return;
+    };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by(|a, b| b.1 .1.cmp(&a.1 .1));
+    let total: u64 = v.iter().map(|x| x.1 .1).sum();
+    crate::write_log(format_args!("alloc-iz: {} yer, toplam {} MiB (1 MiB üstü, serbest bırakılanlar düşülmedi)", v.len(), total >> 20));
+    for ((a, b, kind, protect), (n, bytes)) in v.into_iter().take(40) {
+        crate::write_log(format_args!(
+            "alloc-iz {} MiB {}x kind {kind:#x} protect {protect:#x} at {} <- {}",
+            bytes >> 20, n, crate::crash::place(*a), crate::crash::place(*b)
+        ));
+    }
+}
+
 unsafe extern "system" fn get_file_attributes_w(p: *const u16) -> u32 {
     let (pc, _) = pc_path(p);
     let a = GetFileAttributesW(arg(p, &pc));

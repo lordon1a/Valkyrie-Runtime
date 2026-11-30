@@ -33,6 +33,7 @@ pub struct Peaks {
     pub ram_free_min_mb: Option<f64>,
     pub vram_used_mb: Option<f64>,
     pub vram_budget_mb: Option<f64>,
+    pub shared_mb: Option<f64>,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -57,6 +58,29 @@ static VRAM: AtomicU64 = AtomicU64::new(0);
 static VRAM_BUDGET: AtomicU64 = AtomicU64::new(0);
 static VRAM_NOW: AtomicU64 = AtomicU64::new(NONE);
 static VRAM_BUDGET_NOW: AtomicU64 = AtomicU64::new(0);
+static SHARED: AtomicU64 = AtomicU64::new(0);
+static SHARED_NOW: AtomicU64 = AtomicU64::new(NONE);
+/// Takılma görülünce çağrılır (app: koşuyu raporla bitirir). Kalp atışı thread'inden çağrılır.
+pub static ON_STUCK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+static DUMPS: Mutex<Vec<(&'static str, fn() -> Vec<String>)>> = Mutex::new(Vec::new());
+
+/// Kartın sistem belleği segmenti (DXGI NON_LOCAL): Direct3D'nin PC belleğinde tuttuğu, byte.
+pub fn set_shared(used: u64) {
+    SHARED_NOW.store(used, Relaxed);
+    SHARED.fetch_max(used, Relaxed);
+}
+
+/// Koşu sonu raporuna bir döküm ekler (katmanlar kendi sayaçlarını kaydeder).
+pub fn add_dump(name: &'static str, f: fn() -> Vec<String>) {
+    DUMPS.lock().unwrap_or_else(|e| e.into_inner()).push((name, f));
+}
+
+/// Kayıtlı dökümlerin çıktısı (rapor yazılırken çağrılır).
+pub fn dumps() -> Vec<(String, Vec<String>)> {
+    let d = DUMPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    d.into_iter().map(|(n, f)| (n.to_string(), f())).collect()
+}
+
 static COMMIT_ALARMED: AtomicBool = AtomicBool::new(false);
 static RAM_ALARMED: AtomicBool = AtomicBool::new(false);
 static VRAM_ALARMED: AtomicBool = AtomicBool::new(false);
@@ -127,19 +151,37 @@ pub fn sample() -> String {
             event("BELLEK", &format!("boş fiziksel RAM {:.0} MB", mb(m.ram_free)));
         }
     }
+    // Takılma: kareler başladıktan sonra 15 s boyunca hiç yeni kare yoksa bir kez olay.
+    {
+        static LAST: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
+        static STUCK: AtomicBool = AtomicBool::new(false);
+        let frames = crate::frame::FRAMES.report().frames;
+        let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if frames != l.0 || l.1.is_none() {
+            *l = (frames, Some(Instant::now()));
+        } else if frames > 0 && l.1.is_some_and(|t| t.elapsed().as_secs() >= 15) && !STUCK.swap(true, Relaxed) {
+            drop(l);
+            let text = format!("15 s'dir yeni kare yok (kare {frames} de duruyor)");
+            event("TAKILMA", &text);
+            if let Some(f) = ON_STUCK.get() {
+                f(&text);
+            }
+        }
+    }
     let (v, vb) = (VRAM_NOW.load(Relaxed), VRAM_BUDGET_NOW.load(Relaxed));
     if v != NONE && vb != 0 && v > vb && !VRAM_ALARMED.swap(true, Relaxed) {
         event("VRAM", &format!("kart belleği bütçeyi aştı: {:.0}/{:.0} MB", mb(v), mb(vb)));
     }
     let o = |v: Option<u64>| v.map_or("?".into(), |b| format!("{:.0}", mb(b)));
     format!(
-        " private_mb={} commit_mb={}/{} ram_free_mb={} vram_mb={}/{}",
+        " private_mb={} commit_mb={}/{} ram_free_mb={} vram_mb={}/{} shared_mb={}",
         o(private),
         o(sys.map(|m| m.commit_used)),
         o(sys.map(|m| m.commit_limit)),
         o(sys.map(|m| m.ram_free)),
         o((v != NONE).then_some(v)),
         o((v != NONE).then_some(vb)),
+        o(Some(SHARED_NOW.load(Relaxed)).filter(|&x| x != NONE)),
     )
 }
 
@@ -154,6 +196,7 @@ pub fn report() -> Report {
             ram_free_min_mb: o(&RAM_FREE_MIN),
             vram_used_mb: o(&VRAM),
             vram_budget_mb: o(&VRAM_BUDGET),
+            shared_mb: o(&SHARED),
         },
         events: s.events.clone(),
     }

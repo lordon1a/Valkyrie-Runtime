@@ -14,6 +14,34 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// Bytes held by each owner, and how many objects.
 static OWNERS: Mutex<BTreeMap<&'static str, (i64, i64)>> = Mutex::new(BTreeMap::new());
 /// Each live committed resource's tag: its owner, bytes and description (the largest are listed).
+/// Teşhis (K1 röntgeni): kartın değil PC belleğinin Direct3D nesneleri (upload, readback, L0),
+/// sahibine göre yapılan toplam: (byte, nesne). Serbest bırakılan düşülmez.
+static PC_MADE: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
+fn pc_made(owner: &str, p: &D3D12_HEAP_PROPERTIES, bytes: u64) {
+    let kind = match p.Type {
+        D3D12_HEAP_TYPE_UPLOAD => "UPLOAD",
+        D3D12_HEAP_TYPE_READBACK => "READBACK",
+        D3D12_HEAP_TYPE_CUSTOM => "CUSTOM-L0",
+        _ => "diğer",
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| gozlem::alarm::add_dump("Direct3D PC belleği (yapılan, sahibine göre)", pc_dump));
+    let mut g = PC_MADE.lock().unwrap();
+    let e = g.entry(format!("{owner} [{kind}]")).or_default();
+    e.0 += bytes;
+    e.1 += 1;
+}
+fn pc_dump() -> Vec<String> {
+    let mut v: Vec<_> = PC_MADE.lock().unwrap().iter().map(|(k, &(b, n))| (k.clone(), b, n)).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let mut out: Vec<String> = v.iter().map(|(k, b, n)| format!("{k}: {} MiB, {n} nesne", b >> 20)).collect();
+    out.push(format!(
+        "kartta (canlı, sahibine göre): {}",
+        owners().iter().take(12).map(|(o, b, n)| format!("{o} {} MiB/{n}", b >> 20)).collect::<Vec<_>>().join("; ")
+    ));
+    out
+}
+
 static LIVE: Mutex<BTreeMap<usize, (&'static str, i64, String)>> = Mutex::new(BTreeMap::new());
 
 const TAG: GUID = GUID::from_u128(0x5e1c0a7d_4b1e_4f0b_9a51_3c2d6e8f7a10);
@@ -104,7 +132,16 @@ pub fn resource(owner: &'static str, r: &ID3D12Resource) {
         return;
     }
     let (mut p, mut flags) = (D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAGS::default());
-    if unsafe { r.GetHeapProperties(Some(&mut p), Some(&mut flags)) }.is_err() || !local(&p) {
+    if unsafe { r.GetHeapProperties(Some(&mut p), Some(&mut flags)) }.is_err() {
+        return;
+    }
+    if !local(&p) {
+        if let Some(dev) = device_of(r) {
+            let size = unsafe { dev.GetResourceAllocationInfo(0, &[r.GetDesc()]) }.SizeInBytes;
+            if size != u64::MAX {
+                pc_made(owner, &p, size);
+            }
+        }
         return;
     }
     let Some(dev) = device_of(r) else { return };
@@ -125,6 +162,9 @@ pub fn resource(owner: &'static str, r: &ID3D12Resource) {
 /// `owner` made heap `h`: counted when it is card memory.
 pub fn heap(owner: &'static str, h: &ID3D12Heap) {
     let d = unsafe { h.GetDesc() };
+    if !local(&d.Properties) {
+        pc_made(owner, &d.Properties, d.SizeInBytes);
+    }
     if local(&d.Properties) {
         tag(&h.cast().unwrap(), owner, d.SizeInBytes, None);
         if crate::residency::streamed_texture(owner, d.Flags.0 & D3D12_HEAP_FLAG_DENY_BUFFERS.0 != 0) {

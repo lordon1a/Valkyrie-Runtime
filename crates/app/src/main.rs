@@ -30,5 +30,14 @@ fn main() {
             })
             .expect("süre thread'i");
     }
+    // Takılma (15 s yeni kare yok): koşu raporla biter. Kalp atışı thread'i kendini beklemesin diye ayrı thread.
+    let _ = gozlem::alarm::ON_STUCK.set(|t| {
+        let r = format!("TAKILMA: {t}");
+        let _ = std::thread::Builder::new().name("rt-takilma".into()).spawn(move || host::end_run(&r));
+    });
+    // Teşhis kancası; 30.11 koşusunda takıldı (siyah ekran), kilit düzeltildi ama varsayılan kapalı.
+    if std::env::var("RT_ALLOC_STACKS").as_deref() == Ok("1") {
+        host::izle::install();
+    }
     host::run(&[sys::exports(), mem::exports(), gfx::exports(), shader::exports(), rt::exports(), stream::exports()])
 }

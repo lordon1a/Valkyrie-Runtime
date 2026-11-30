@@ -1384,6 +1384,7 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
         let mut r: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) }.ok()?;
         let r = r?;
+        mem::ledger::resource("gfx: engine table", &r);
         let mut p = std::ptr::null_mut();
         unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
         let null = views.null_slot(&dev, false);

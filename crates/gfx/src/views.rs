@@ -123,6 +123,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
     let mut table: Option<ID3D12Resource> = None;
     unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut table) }?;
     let slot_table = table.unwrap();
+    mem::ledger::resource("gfx: view slot table", &slot_table);
     let mut slot_ptr = std::ptr::null_mut();
     unsafe { slot_table.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut slot_ptr)) }?;
     unsafe { std::ptr::write_bytes(slot_ptr as *mut u8, 0xff, slots * 4) };
@@ -639,6 +640,7 @@ pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     let mut buf: Option<ID3D12Resource> = None;
     unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf) }?;
     let buf = buf.unwrap();
+    mem::ledger::resource("gfx: remainder table", &buf);
     let mut ptr = std::ptr::null_mut();
     unsafe { buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }?;
     unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, host_slots() as usize * 4) };
