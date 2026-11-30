@@ -14,6 +14,8 @@ Binding for every agent (Claude, Codex, Gemini, others) and every human. Read th
    - `victory*`, `vw-runtime`, `vw-*`
    - `alfred-source-audit`, `trustno1-src`, `leonida*`
    - `native-runtime`, `native-runtime-notes`
+   - **`foxhound`** (readmet3xt-lab/foxhound, important): a VIctory fork that plays the world on RTX. It has a
+     Series S profile with a VRAM limit and on-demand texture detail.
 
    Then check GitHub forks. Reuse and adapt (licence-compatible), and name the source in the commit.
 
