@@ -49,3 +49,14 @@ Kanıtlı:
 - PC KORUMA RAM eşiği 50 MB / 5 s'ye çekildi (150 MB açılışta gereksiz tetikliyordu).
 Tahmin (kanıtsız): E_OUTOFMEMORY sabit büyük disk belleğiyle (min = max) gider; RAM yine dolar ama commit sınırı baştan yüksek olur.
 Sıradaki: Yiğit'in kararı: sabit disk belleği denemesi; yoksa havuzları karta taşıma (VICTORY_MEM_POOL_IN_PC=0, gate5e bekçi riski).
+
+## 30.11 10:45 — Faz 1b adım 1 (Series S) ve 3 (debug kapalı)
+Kanıtlı:
+- Series S'in iki tuzağı oyunun kendi bütçeleriydi, site yamasıyla X boyuna çekildi (`native-runtime-notes/sites/host.series-s.patches.txt`):
+  e2 yazma-birleşik havuz 1277→2199 MiB (run_0031, int3 +0x2219650); derinlik/hedef görünüm bütçesi 297→710 MiB (run_0032, int3 +0x2473e88). FSR kapalı (X-719).
+- run_0033 (Series S, yamalarla): 20 sn, ölüm +0x72ac (E_OUTOFMEMORY), tepe süreç özel 12,4 GB; 12,8 sn'de sistem commit sınırı (34,5 GB) doldu, süreç o an 10,35 GB.
+- Oyunun kendi commit'leri S'te ~8,9 GB (per-frame 3094 + kart sonuçları 1621 + işlemci 4230 MB); süreçte kalan ~3,5 GB sürücü/bizim.
+- kosu.sh K1 varsayılanı: VICTORY_SERIES_S=1 VICTORY_D3D_DEBUG=0 (ek argümanla geri alınır).
+- Sızıntı: oyun kapalıyken commit 19,7 GB, süreçlerin toplamı 11,2 GB → ~8,5 GB sahipsiz (çekirdek havuzları 1,2 GB; açıklanmayan kısım koşu başına ~0,9 GB birikiyor). Yeniden başlatma sonrası 10,3 GB idi.
+Tahmin (kanıtsız): sahipsiz commit sürücünün/DWM'nin bıraktığı paylaşımlı yüzeyler ya da bölümler.
+Sıradaki: yeniden başlatma sonrası temiz 60 sn S ölçümü; WC kaynağı ve çift açılışın gerçek RAM'i.

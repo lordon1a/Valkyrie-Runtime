@@ -16,6 +16,8 @@ cd $R
 ( tail -n +1 --pid=$$ -f $R/logs/$AD.stdout 2>/dev/null | grep -a --line-buffered "^OLAY" ) &
 IZLE=$!
 # Otomatik Enter (OTO_ENTER=0 kapatır): ilk sahne Enter bekler. İlk kare logda görününce
+# K1 profili (30.11): VICTORY_SERIES_S=1 (küçük konsol bütçeleri, sites/host.series-s.patches.txt) ve
+# VICTORY_D3D_DEBUG=0 (debug katmanı kapalı). Geri almak: ek argüman VICTORY_SERIES_S=0 / VICTORY_D3D_DEBUG=1.
 # 15 s boyunca her 1,5 s'de bir Enter (tuş dosyası: VICTORY_KEYS_FILE, pencere odağı gerekmez).
 if [ "${OTO_ENTER:-1}" != 0 ]; then
   ( until grep -aq "present [1-9]" $R/logs/$AD.log 2>/dev/null; do sleep 0.5 >/dev/null 2>&1; done
@@ -48,6 +50,7 @@ env RT_IMPORTS='C:\CLLL\.calisma\yeni-runtime\k0_harita\imports.json' RT_WATCH='
     VICTORY_OVERLAY=0 VICTORY_DXC='C:\CLLL\.calisma\xcl_tools\dxc\bin\x64' VICTORY_SHADERS=engine \
     VICTORY_MEM_POOL_IN_PC=1 VICTORY_STREAM_CONVERTER=0 VICTORY_RT_OFF=1 \
     VICTORY_UNWRITTEN=continue VICTORY_MISSING_PROGRAMS=skip \
+    VICTORY_SERIES_S=1 VICTORY_D3D_DEBUG=0 \
     VICTORY_KEYS_FILE='C:\CLLL\.calisma\nr-run\input\keys.txt' VICTORY_RUN=$AD \
     "$@" "$EXE" > $R/logs/$AD.stdout 2>&1
 KOD=$?; sleep 1; kill $IZLE ${ENTER:-} $BEKCI 2>/dev/null; pkill -f "tail -n +1 -f $R/logs/$AD.stdout" 2>/dev/null
