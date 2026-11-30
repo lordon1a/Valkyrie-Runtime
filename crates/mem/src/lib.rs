@@ -883,7 +883,8 @@ pub fn views_cover(va: usize, len: usize) -> bool {
     if card::in_pool(va, len) {
         return true;
     }
-    if residue::mode() != 0 {
+    // The two measuring switches that change views' protection.
+    if residue::mode() != 0 || watch::on() {
         return false;
     }
     let s = state();

@@ -42,7 +42,7 @@ static LOGGED: AtomicU64 = AtomicU64::new(0);
 static CARD: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 static CARD_BLIND: host::Counter = host::Counter::new("mem: watch: card-memory ranges Windows would not protect (the watch cannot see them)");
 
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_MEM_WATCH").as_deref() == Ok("1"))
 }

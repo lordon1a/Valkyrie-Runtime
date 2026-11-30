@@ -216,3 +216,19 @@ Kanıtlı:
 - run_0108 128 s'de TAKILMA: kart 6777/7249 MB, son karelerde kart süresi 0.6→1.6→41.8 s. run_0103'ün 450+ s'deki tablosunun aynısı (kart kare başı 2-6 s, VRAM 7488 MB). Yani aynı duvara artık 4 kat erken varıyoruz.
 Kanıtsız: kart süresinin patlaması VRAM taşmasından (WDDM sayfalama) mı, başka bir GPU beklemesinden mi.
 Sıradaki: VRAM bütçesi — stream doku/tile heap'lerini kartın bütçesine göre sınırlamak (foxhound: VRAM limiti + talep üzerine doku detayı).
+
+## 30.11 18:40 — donmanın kökü VRAM değil, RAM (run_0109)
+Kanıtlı:
+- run_0109 (VICTORY_TILE_HEAP_CAP_MB=1536, tek değişken): yine ~130 s'de TAKILMA, kart 5635/7249 MB (bütçenin altında). Kart süresi 98-106 s arası 0.3→8.5 s. Yani VRAM taşması tek başına sebep değil.
+- Aynı aralıkta kart PC belleğinden okuyor: 7 s'de 2,280 MB "graphics heap part (cached)" (PC belleği kart için açılmış heap). Boş RAM 176 MB.
+Kanıtsız (en güçlü aday): RAM dolu → Windows bu PC heap'inin sayfalarını diske atıyor → kart her gönderimde onları geri yüklüyor → kare saniyeler sürüyor.
+Sınama: VICTORY_LOW_RAM_POOL_MB=2048 (~1 GB RAM geri) ile koşu.
+
+## 30.11 18:45 — havuz 2 GB denemesi (run_0110)
+Kanıtlı:
+- run_0110 (VICTORY_LOW_RAM_POOL_MB=2048, tek değişken): yükleyici ~140 s'de başladı, 177 s'de yine TAKILMA.
+- Süreç özel 17.4 GB (havuz küçüldü ama toplam büyüdü), en az boş RAM 124 MB; kart yerel 7934/7249 MB, kartın paylaşımlı (PC) segmenti 4556 MB.
+- Donma anında 5 ayrı kuyrukta tek listelik gönderimler aynı anda 1.2-1.4 s, en kötü 10.3 s: tek bir yavaş shader değil, kartın tamamı bekliyor (sayfalama imzası).
+- Kare: 1745 dispatch, 5116 indirect execute, 3195 pipeline — gerçek dünya çizimi başlamış.
+Kanıtsız: hem yerel VRAM bütçeyi aşıyor hem RAM dolu; WDDM ikisi arasında sayfalıyor. Havuzu küçültmek tek başına yetmiyor.
+Sıradaki: paylaşımlı segmentin 4.5 GB'ının dökümü (hangi heap/kaynak PC segmentinde) ve yerel VRAM'in bütçe altında tutulması.

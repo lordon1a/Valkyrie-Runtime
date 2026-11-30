@@ -2,62 +2,51 @@
 
 > Rewrite this whole file at the end of every session (rules: `AGENTS.md` §2). Keep it under one screen.
 
-**Updated:** 2026-11-30 · **by:** Claude (Opus) · **branch:** `main` · **last code commit:** `868244d`
+**Updated:** 2026-11-30 18:40 · **by:** Claude (Opus) · **branch:** `main` · **last code commit:** `e817072`
 
 ## Goal right now
 
-Get past the world load and capture the **first 3D world frame** through compose. Then close K1 (600 s without a
-crash). In parallel, design work on **release on send** for the streaming pool (README §5.4).
+Get past the world load and capture the **first 3D world frame**. Then close K1 (600 s without a crash).
 
 ## State (proven)
 
-- run_0094 (Series S, 240 s):
-  - no crash, no GPU loss, no PC-guard stop;
-  - the world load had not finished at 240 s (frame 3600 = loading art).
-- Peak process private 13.8 GB, VRAM 4.75 GB, minimum free RAM 209 MB.
-- Unowned system commit at 100 s: 9.4 GB (baseline 5.1).
-- Streaming pool opens at 3,016 MiB. The loader word is 3,977 → 3,016 with `VICTORY_LOW_RAM=1`.
-- Series S budgets: target 336 MiB, e2 1,536 MiB. Both boot without traps.
-- `SEC_RESERVE` + commit on first map (`VICTORY_TEK_EV`) was measured: the title maps all 99,776 pages at once,
-  so the peak is unchanged. Do not retry it as a memory fix.
+- Machine: pagefile fixed 40 GB (commit limit ~57 GB), `TdrDelay=60` (docs/RUNNING.md). Both were needed:
+  run_0095 hit commit exhaustion, run_0100 lost the device at 188 s.
+- AMD instructions are patched in place (106461d): CLZERO loops call a stub, MONITORX/MWAITX are inline.
+  run_0104: AMD exceptions ~57k/s → 3 total, +21% frames.
+- Stream's readable checks no longer call VirtualQuery under the wire lock (e817072). It took 77 s of 95 s of
+  lock hold in 150 s (the write-only pool's 1.5 GiB mapping: 14-19 ms a call). run_0108: lock hold 95 → 40 s,
+  requests +60%, the loader starts at ~115 s instead of ~395 s.
+- `VICTORY_LOADER_WORD=follow` (word follows the card budget) kept run_0102 alive 320 s; used in all runs since.
 
 ## State (not proven)
 
-- Private memory is 11.2 GB already at 27 s in run_0094, higher than earlier runs. Cause unknown. A candidate is
-  the pipeline warm-up (758 pipelines rebuilt) growing driver memory.
-- e2 at 1,536 MiB may not hold deeper in the world.
+- The wall now: when the loader runs, VRAM fills (6.8-7.5 GB of 7.25 budget) and card time per frame goes to
+  seconds (run_0108: 41.8 s at 113 s; run_0103: 2-6 s from 450 s), then the game stalls. Likely WDDM paging,
+  because system RAM is full too (free RAM 90-270 MB).
+- VRAM at the stall (run_0108): stream tile heaps 2.6 GB, game resources 2.3 GB, static asset card copies
+  1.2 GB, rest ~1.3 GB.
 
 ## Next step (exactly)
 
-Build **release on send** for the streaming pool (README §5.4, DECISIONS D7).
-
-Evidence that it pays (run_0097, `VICTORY_MEM_RESIDUE=2`):
-- 87% of pool pages sent to the card are never touched by the CPU again.
-- 11.7% are read and 1.6% are written. Those are CPU metadata mixed into pool pages ('PSIN' headers, object
-  fields, vtable stores).
-- Our own code read 0 sent pages in that window.
-
-Plan:
-1. `mem/src/pages.rs`: per-page sections for the pool (flags 0x380), created lazily.
-2. On `graphics_page_sent`: unmap the CPU views, leave a no-access placeholder, close the section.
-3. Fault handler: on touch, create a section, read the page back from the card copy, map it, and mark it
-   "CPU page" (never released again).
-4. Switch `VICTORY_POOL_DROP` (default off until proven), with counters for released, faulted back and
-   readback MB.
-
-Also: run_0095 showed that 240 s in run_0094 was luck. The guard cut at 155 s on real commit exhaustion
-(35.5 / 35.8 GB).
+1. Read the run with `VICTORY_TILE_HEAP_CAP_MB=1536` (STATUS.md 18:40). If the stall goes away, VRAM is the
+   cause and a real budget is next. If streaming starves instead, the cap is not the answer.
+2. Memory is short on both sides. The structural fix is still **release on send** (README §5.4, stage C):
+   ~3 GB of RAM back from the streaming pool. Stage B (per-page sections) is in, behind `VICTORY_POOL_SPLIT=1`.
+3. Texture conversion tasks pile up (9k-55k queued at exit) but are not CPU bound (run_0105).
 
 ## Verify
 
-- `run_XXXX/report.md`: duration, first-cause event.
-- Still images in `logs/yr-*-stills/`: a non-loading-art frame is the milestone.
-- Counter `gfx: presents composed from two planes` keeps rising.
+- `run_XXXX/report.md`: duration, first-cause event. `^load:` lines: when `steps` starts rising.
+- `^sec N:` lines: `card ms median` above ~100 is the paging sign.
+- Stills in `logs/yr-*-stills/`.
 
 ## Open risks
 
 - `cb_mirror` stale copies may show up only in the 3D world (`GECICI_YAMALAR.md` §2).
-- The streaming-pool RAM copy (~3 GB) is the main commit cost until release on send exists.
+- `mem::views_cover` trusts that no view's protection changes except the residue census. If the game ever
+  protects a mapped title page itself, stream could read a protected page (`VICTORY_READABLE_ASK=1` turns the
+  fast path off).
 
 ## History
 
