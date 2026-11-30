@@ -52,6 +52,12 @@ struct Section {
     /// Tek Ev (K1): a reserved section (SEC_RESERVE) commits a 64 KiB page at its first map or
     /// read; one bit per page in the section. None: committed whole (SEC_COMMIT).
     committed: Option<Vec<u64>>,
+    /// Release on send, stage B (30.11, `VICTORY_POOL_SPLIT=1`): a large reserved section made as
+    /// one 64 KiB section per page, each created at its first use; 0 = not made yet. `handle` is
+    /// then 0 and `own` is a placeholder reservation of the whole size holding each page's own
+    /// view at its offset, so pointers into it stay contiguous as before. Lets a page's commit be
+    /// given back alone (stage C) by closing its section.
+    split: Option<Vec<usize>>,
 }
 
 /// Tek Ev (K1, 30.11): the streaming pool's 6236 MiB section was committed whole at boot, the
@@ -63,6 +69,16 @@ pub(crate) fn tek_ev() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_TEK_EV").as_deref() != Ok("0"))
 }
 const RESERVE_FROM: u64 = 1 << 30;
+
+/// Release on send, stage B: see `Section::split`. Off by default until measured.
+pub(crate) fn pool_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_POOL_SPLIT").as_deref() == Ok("1"))
+}
+static SPLIT_SECTIONS: host::Counter = host::Counter::new("mem: large sections made page by page (VICTORY_POOL_SPLIT)");
+static SPLIT_PAGES_MADE: host::Counter = host::Counter::new("mem: page sections made at first use (VICTORY_POOL_SPLIT)");
+static SPLIT_REFUSED: host::Counter = host::Counter::new("mem: page sections Windows refused (VICTORY_POOL_SPLIT)");
+static SPLIT_NOT_HEAP: host::Counter = host::Counter::new("mem: a page-by-page section asked to open as one heap (refused)");
 static RESERVED_SECTIONS: host::Counter = host::Counter::new("mem: sections reserved, committed page by page at first use (Tek Ev)");
 pub(crate) static PAGES_COMMITTED: host::Counter = host::Counter::new("mem: reserved sections' 64 KiB pages committed at first use (Tek Ev)");
 static COMMIT_REFUSED: host::Counter = host::Counter::new("mem: reserved section pages Windows refused to commit");
@@ -135,6 +151,21 @@ impl Pages {
         };
         let bytes = count * PAGE as u64;
         let reserve = tek_ev() && bytes >= RESERVE_FROM;
+        if reserve && pool_split() {
+            let own = unsafe { VirtualAlloc2(None, None, bytes as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as usize;
+            if own == 0 {
+                host::log!("mem: XMemAllocatePhysicalPages: no address room of {} MiB for a page-by-page section: {:?}", bytes >> 20, unsafe { GetLastError() });
+                self.free.insert(first, count);
+                return None;
+            }
+            SECTIONS_MADE.hit();
+            SPLIT_SECTIONS.hit();
+            host::log!("mem: section of {} MiB made page by page (VICTORY_POOL_SPLIT): each 64 KiB page its own section at first use", bytes >> 20);
+            let id = self.sections.len();
+            self.sections.push(Some(Section { handle: 0, first, pages: count, live: count, views: 0, flags, own, slot: None, mapped: false, committed: None, split: Some(vec![0; count as usize]) }));
+            self.by_first.insert(first, id);
+            return Some((first..first + count).map(|i| i << 4).collect());
+        }
         let kind = if reserve { SEC_RESERVE } else { SEC_COMMIT };
         let h = unsafe {
             CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | kind, (bytes >> 32) as u32, bytes as u32, None)
@@ -158,7 +189,7 @@ impl Pages {
             host::log!("mem: section of {} MiB reserved (Tek Ev): pages committed at first map or read", bytes >> 20);
         }
         let committed = reserve.then(|| vec![0u64; (count as usize).div_ceil(64)]);
-        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0, slot: None, mapped: false, committed }));
+        self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0, slot: None, mapped: false, committed, split: None }));
         self.by_first.insert(first, id);
         Some((first..first + count).map(|i| i << 4).collect())
     }
@@ -232,6 +263,19 @@ impl Pages {
 
     fn close(&mut self, id: usize) {
         if let Some(s) = self.sections[id].take() {
+            if let Some(handles) = &s.split {
+                unsafe {
+                    for (k, &h) in handles.iter().enumerate() {
+                        if h != 0 {
+                            let _ = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: (s.own + k * PAGE) as _ }, MEM_PRESERVE_PLACEHOLDER);
+                            let _ = CloseHandle(HANDLE(h as _));
+                        }
+                    }
+                    let _ = VirtualFree(s.own as _, s.pages as usize * PAGE, COALESCE);
+                    let _ = VirtualFree(s.own as _, 0, MEM_RELEASE);
+                }
+                return;
+            }
             unsafe {
                 if s.own != 0 {
                     let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: s.own as _ });
@@ -242,7 +286,45 @@ impl Pages {
     }
 
     pub(crate) fn section_handle(&self, id: usize) -> Option<HANDLE> {
-        self.sections.get(id)?.as_ref().map(|s| HANDLE(s.handle as _))
+        let s = self.sections.get(id)?.as_ref()?;
+        if s.split.is_some() {
+            SPLIT_NOT_HEAP.hit();
+            return None;
+        }
+        Some(HANDLE(s.handle as _))
+    }
+
+    /// Stage B: page `k` of a page-by-page section, made now if needed (its section, and mem's own
+    /// view of it at `own + k * PAGE`). The page's section handle.
+    fn split_page(&mut self, id: usize, k: usize) -> Option<HANDLE> {
+        let s = self.sections.get_mut(id)?.as_mut()?;
+        let own = s.own;
+        let handles = s.split.as_mut()?;
+        if handles[k] != 0 {
+            return Some(HANDLE(handles[k] as _));
+        }
+        let h = match unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, PAGE as u32, None) } {
+            Ok(h) => h,
+            Err(e) => {
+                if SPLIT_REFUSED.hit() <= 4 {
+                    host::log!("mem: a 64 KiB page section refused by Windows: {e}");
+                    gozlem::alarm::event("BELLEK", &format!("64 KiB sayfa bölümü reddedildi: {e}"));
+                }
+                return None;
+            }
+        };
+        let at = own + k * PAGE;
+        let try_map = || unsafe { MapViewOfFile3(h, Some(process()), Some(at as _), 0, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == at };
+        if !(try_map() || (split(at, PAGE) && try_map())) {
+            host::log!("mem: our own view of a page section at {at:#x} refused: {:?}", unsafe { GetLastError() });
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return None;
+        }
+        handles[k] = h.0 as usize;
+        SPLIT_PAGES_MADE.hit();
+        Some(h)
     }
 
     pub(crate) fn section_flags(&self, id: usize) -> Option<u64> {
@@ -274,6 +356,10 @@ impl Pages {
     /// (made at the first ask; it is no mapping of the game's).
     pub(crate) fn page_bytes(&mut self, page: u64) -> Option<*mut u8> {
         let (id, off) = self.lookup(page)?;
+        if self.sections[id].as_ref()?.split.is_some() {
+            self.split_page(id, off as usize / PAGE)?;
+            return Some((self.sections[id].as_ref()?.own + off as usize) as *mut u8);
+        }
         let s = self.sections[id].as_mut()?;
         if s.own == 0 {
             let v = unsafe { MapViewOfFile3(HANDLE(s.handle as _), Some(process()), None, 0, 0, VIRTUAL_ALLOCATION_TYPE(0), PAGE_READWRITE.0, None) };
@@ -329,6 +415,10 @@ impl Pages {
     /// Tek Ev: the whole section committed (before it is opened as a Direct3D 12 heap).
     pub(crate) fn commit_all(&mut self, id: usize) -> bool {
         let Some(s) = self.sections.get(id).and_then(|s| s.as_ref()) else { return false };
+        if s.split.is_some() {
+            SPLIT_NOT_HEAP.hit();
+            return false;
+        }
         if s.committed.is_none() {
             return true;
         }
@@ -343,7 +433,12 @@ impl Pages {
     /// mem's own view of the whole section (made if needed): its base, for opening the section's
     /// pages as a heap by address (sızıntı düzeltmesi, 30.11).
     pub(crate) fn own_view(&mut self, id: usize) -> Option<usize> {
-        let first = self.sections.get(id)?.as_ref()?.first;
+        let s = self.sections.get(id)?.as_ref()?;
+        if s.split.is_some() {
+            SPLIT_NOT_HEAP.hit();
+            return None;
+        }
+        let first = s.first;
         self.page_bytes(first << 4)?;
         self.sections[id].as_ref().map(|s| s.own)
     }
@@ -430,6 +525,22 @@ impl Pages {
     }
 
     pub(crate) fn map_run(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {
+        if self.sections[sec].as_ref().is_some_and(|s| s.split.is_some()) {
+            // Stage B: one view per page, each of its own page section.
+            for k in 0..len / PAGE {
+                let (at, o) = (va + k * PAGE, off + (k * PAGE) as u64);
+                let Some(h) = self.split_page(sec, o as usize / PAGE) else { return false };
+                let try_map = || unsafe { MapViewOfFile3(h, Some(process()), Some(at as _), 0, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == at };
+                if !(try_map() || (split(at, PAGE) && try_map())) {
+                    host::log!("mem: MapViewOfFile3 of a page section at {at:#x} refused: {:?}", unsafe { GetLastError() });
+                    return false;
+                }
+                self.views.insert(at, View { len: PAGE, section: sec, offset: o });
+                self.sections[sec].as_mut().unwrap().views += 1;
+            }
+            ev.push(MapEvent::Mapped { va, len, section: sec, offset: off });
+            return true;
+        }
         let h = self.section_handle(sec).unwrap();
         let try_map = || unsafe {
             MapViewOfFile3(h, Some(process()), Some(va as _), off, len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == va
