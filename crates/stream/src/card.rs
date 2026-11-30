@@ -586,9 +586,23 @@ fn only_ours(r: &ID3D12Resource) -> bool {
 
 /// Every byte of `[va, va+len)` is committed and readable by the processor.
 fn readable(va: u64, len: u64) -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static FAST: host::Counter = host::Counter::new("stream: readable checks answered by mem's views (no VirtualQuery)");
+    static SLOW: host::Counter = host::Counter::new("stream: readable checks asked of Windows (VirtualQuery)");
+    // `VICTORY_READABLE_ASK=1`: always ask Windows, as before (run_0104).
+    if !*ASK.get_or_init(|| std::env::var("VICTORY_READABLE_ASK").as_deref() == Ok("1")) && mem::views_cover(va as usize, len as usize) {
+        FAST.hit();
+        return true;
+    }
+    SLOW.hit();
     let t = std::time::Instant::now();
     let r = readable_now(va, len);
-    host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
+    let us = t.elapsed().as_micros() as u64;
+    host::meter::count("stream: microseconds checking the game's bytes are readable", us, false);
+    static SLOW_LOGGED: host::Counter = host::Counter::new("stream: slow readable checks logged (over 2 ms)");
+    if us > 2000 && SLOW_LOGGED.hit() <= 24 {
+        host::log!("stream: readable check of {len:#x} bytes at {va:#x} took {us} us: {}", mem::describe(va as usize));
+    }
     r
 }
 

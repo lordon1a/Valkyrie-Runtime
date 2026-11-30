@@ -206,3 +206,13 @@ Kanıtlı:
 - run_0105 (VICTORY_STREAM_TASKS=9, tek değişken): daha kötü. 145 s'de kare 2720 (run_0104: 3342), istek 51k (74k), kuyruk yine 10,362.
 - Görev başına ortalama 2.7 ms (160 s / 59,821); 9 worker ortalama ~1.2'si dolu iken kuyruk büyüyor → görevler CPU değil kilit/bekleme bağlı (tahmin, ölçülecek).
 Sıradaki: dönüştürme görevinin içinde kilit bekleme süresini ölç (pool kilidi, kopya kuyruğu).
+
+## 30.11 18:30 — readable kontrolü kilidin altından çıktı (run_0106..0108)
+Kanıtlı:
+- run_0104'te wire lock 150 s'de 95 s tutuldu, bunun 77 s'i card.rs `readable` (VirtualQuery); diğer thread'ler 744 s bekledi.
+- Yavaş kontrollerin hepsi write-only pool'da: 1.5 GiB eşlemede VirtualQuery çağrı başı 14-19 ms (yr-1130-1818 örnek logu).
+- Düzeltme: `mem::views_cover` — aralık write-only pool içindeyse ya da mem'in kendi görünümleriyle kaplıysa Windows'a sorulmaz (`VICTORY_READABLE_ASK=1` eskiye döner).
+- run_0108: readable 0 s (25,949 kontrolün hepsi hızlı yol), kilit tutma 95→40 s, bekleme 744→203 s, istek 145 s'de 112k (önce ~70k), yükleyici ~115 s'de başladı (önce 395 s).
+- run_0108 128 s'de TAKILMA: kart 6777/7249 MB, son karelerde kart süresi 0.6→1.6→41.8 s. run_0103'ün 450+ s'deki tablosunun aynısı (kart kare başı 2-6 s, VRAM 7488 MB). Yani aynı duvara artık 4 kat erken varıyoruz.
+Kanıtsız: kart süresinin patlaması VRAM taşmasından (WDDM sayfalama) mı, başka bir GPU beklemesinden mi.
+Sıradaki: VRAM bütçesi — stream doku/tile heap'lerini kartın bütçesine göre sınırlamak (foxhound: VRAM limiti + talep üzerine doku detayı).

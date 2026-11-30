@@ -7,6 +7,11 @@
   `araclar/kosu.sh`.
 - A translated shader cache under `C:\CLLL\.calisma\nr-run\native-cache-x\`, produced by `victory-prebuild.exe`.
 - The run folder `C:\CLLL\.calisma\nr-run\`: `logs/`, `input/`, `storage/`, `cache/`, `run_XXXX/`.
+- Machine settings the reference PC uses (set by the owner, 2026-11-30):
+  - pagefile fixed at 40,960 MB (commit limit ~57 GB). With the default, run_0095 hit real commit
+    exhaustion at 155 s (35.5 / 35.8 GB).
+  - `TdrDelay=60` and `TdrDdiDelay=60` under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
+    run_0100 lost the device (0x887A0006) at 188 s with the default 2 s.
 
 ## Build
 
@@ -72,5 +77,10 @@ The defaults below are the current ones. Every bridge has an off switch.
 | `VICTORY_REAL_CONSTANTS` | off | Real CBVs instead of raw views (upstream path) |
 | `VICTORY_RT_OFF` | 1 | Ray tracing off |
 | `VICTORY_KEYS_FILE` | `input/keys.txt` | Key automation file (`Enter:200` = press Enter for 200 ms) |
+| `VICTORY_LOADER_WORD` | off | `follow`: the loader budget word follows the card's budget (run_0102: survived 320 s) |
+| `VICTORY_POOL_SPLIT` | off | Streaming pool made as one 64 KiB section per page (release on send, stage B) |
+| `VICTORY_MEM_RESIDUE` | 0 | Census of CPU touches on sent pool pages (1 writes, 2 reads too; diagnostic, crashes ~70 s) |
+| `VICTORY_STREAM_TASKS` | half the workers | Workers that may run texture conversions (run_0105: 9 was slower) |
+| `VICTORY_READABLE_ASK` | off | `1`: stream asks Windows (VirtualQuery) for every readable check instead of mem's views |
 
 The full list of switches is in the code: `grep -rhoE 'VICTORY_[A-Z0-9_]+' crates | sort -u`.

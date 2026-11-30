@@ -875,6 +875,28 @@ pub fn unmap_pages(va: usize, count: usize) {
     map_as(PoolView::Gpu, va, count, None);
 }
 
+/// Whether every byte of `[va, va+len)` lies in views mem mapped itself. mem maps every view
+/// PAGE_READWRITE and changes no view's protection (except the residue census, then this answers
+/// false), so a covered range is readable without asking Windows: VirtualQuery over the title's
+/// large sections cost stream 77 s of 95 s of wire-lock hold in 150 s (run_0104).
+pub fn views_cover(va: usize, len: usize) -> bool {
+    if card::in_pool(va, len) {
+        return true;
+    }
+    if residue::mode() != 0 {
+        return false;
+    }
+    let s = state();
+    let (mut at, end) = (va, va + len);
+    while at < end {
+        match s.pages.view_end(at) {
+            Some(e) if e > at => at = e,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The section and byte offset showing at `va`, if a page is mapped there.
 pub fn page_at(va: usize) -> Option<(usize, u64)> {
     state().pages.page_at(va)

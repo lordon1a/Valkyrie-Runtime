@@ -51,6 +51,13 @@ static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
 static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
+/// Whether `[va, va+len)` lies inside the write-only pool while it exists. The pool is readable
+/// over its whole size for its life (committed PC memory, or card heaps mapped over it), and
+/// VirtualQuery over its 1.5 GiB mapping took 14-19 ms a call (yr-1130-1818).
+pub(crate) fn in_pool(va: usize, len: usize) -> bool {
+    POOL.lock().unwrap().as_ref().is_some_and(|p| va >= p.base && va.saturating_add(len) <= p.base + p.size)
+}
+
 /// The write-only pool's bytes on its heaps, and whether those are card memory (GPU upload).
 pub(crate) fn pool_bytes() -> (usize, bool) {
     match POOL.lock().unwrap().as_ref() {

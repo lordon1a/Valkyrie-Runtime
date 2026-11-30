@@ -51,7 +51,7 @@ fn on() -> bool {
 }
 
 /// 0 off, 1 writes only (read-only views), 2 reads and writes (no-access views).
-fn mode() -> u8 {
+pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_MEM_RESIDUE").as_deref() {
         Ok("1") => 1,

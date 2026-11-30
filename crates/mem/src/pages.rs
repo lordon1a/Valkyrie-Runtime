@@ -337,6 +337,12 @@ impl Pages {
         (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64))
     }
 
+    /// The end of the view holding `va`, if one does.
+    pub(crate) fn view_end(&self, va: usize) -> Option<usize> {
+        let (&b, v) = self.views.range(..=va).next_back()?;
+        (va < b + v.len).then_some(b + v.len)
+    }
+
     /// Like `page_at`, with the bytes from `va` that stay contiguous in both the address space
     /// and the section, across adjacent views.
     pub(crate) fn view_at(&self, va: usize) -> Option<(usize, u64, usize)> {
