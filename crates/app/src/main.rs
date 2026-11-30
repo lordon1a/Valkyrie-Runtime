@@ -31,6 +31,11 @@ fn main() {
             .expect("süre thread'i");
     }
     // Takılma (15 s yeni kare yok) ya da PC koruması (bellek tükendi): koşu raporla biter. Kalp atışı thread'i kendini beklemesin diye ayrı thread.
+    let _ = host::ON_EXIT.set(|| {
+        gfx::shutdown();
+        let (r, s) = mem::release_opened();
+        host::log!("mem: kapanış: açılan heap'ler bırakıldı: {r} adres, {s} bölüm");
+    });
     let _ = gozlem::alarm::ON_STUCK.set(|t| {
         let r = t.to_string();
         let _ = std::thread::Builder::new().name("rt-takilma".into()).spawn(move || host::end_run(&r));

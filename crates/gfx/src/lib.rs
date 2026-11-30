@@ -1059,6 +1059,28 @@ fn release_later(objs: Vec<windows::core::IUnknown>, then: Option<Box<dyn FnOnce
     }
 }
 
+/// Temiz kapanış (host::ON_EXIT): her kuyruğun son sinyaline kadar kart işi biter (en çok 3 s),
+/// sonra swap chain bırakılır; süreç ondan sonra sonlandırılır.
+pub fn shutdown() {
+    let t = std::time::Instant::now();
+    let qs: Vec<usize> = QUEUES.try_lock().map(|g| g.clone()).unwrap_or_default();
+    let mut left = 0;
+    for q in &qs {
+        let p = pre(*q as *mut c_void);
+        let last = p.signalled.load(Acquire);
+        let Some(f) = p.fence.get() else { continue };
+        while unsafe { f.GetCompletedValue() } < last {
+            if t.elapsed() > std::time::Duration::from_secs(3) {
+                left += 1;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let swap = present::PRESENTER.try_lock().ok().and_then(|mut g| g.take()).is_some();
+    host::log!("gfx: kapanış: {} kuyruk, {} boşalmadı, {} ms; swap chain bırakıldı: {swap}", qs.len(), left, t.elapsed().as_millis());
+}
+
 /// Let go of what every queue has finished with.
 fn drain() {
     deliver_all();

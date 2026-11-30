@@ -479,6 +479,10 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
             Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
         }
         Home::Placeholder | Home::Part => {
+            // TEŞHİS (30.11, sızıntı A/B): VICTORY_SECTION_HEAPS=0 bölümleri kart için açmaz.
+            if std::env::var("VICTORY_SECTION_HEAPS").as_deref() == Ok("0") {
+                return None;
+            }
             let (sec, off, left) = crate::state().pages.view_at(va)?;
             let (handle, pages) = {
                 let mut s = crate::state();
@@ -542,6 +546,21 @@ pub(crate) fn homes_over(va: usize, len: usize) -> usize {
     let s = crate::state();
     let secs = s.pages.views_in(va, va + len).iter().filter(|(v, _)| s.pages.view_at(*v).is_some_and(|(sec, ..)| opened.contains(&sec))).count();
     set + secs
+}
+
+/// Temiz kapanış (host::ON_EXIT): kart için açılan PC bellek heap'leri (adres ve dosya eşlemesi)
+/// süreç sonlanmadan bırakılır. Teşhis 30.11: koşu başına ~0,9 GB sahipsiz commit = dosya
+/// eşlemesinden açılan bölüm heap'leri (895 MiB) boyunda.
+pub fn release_opened() -> (usize, usize) {
+    let taken = OPENED_HEAPS.try_lock().ok().and_then(|mut g| g.take());
+    match taken {
+        Some(o) => {
+            let n = (o.regions.len(), o.sections.len());
+            drop(o);
+            n
+        }
+        None => (0, 0),
+    }
 }
 
 /// The buffer over an opened heap, opening it at the first ask.

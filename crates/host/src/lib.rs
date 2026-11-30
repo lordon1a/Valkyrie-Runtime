@@ -139,11 +139,20 @@ pub(crate) fn exit(code: u32) -> ! {
     if let Some(dir) = gozlem::global::finish(&reason, "BELİRLENMEDİ") {
         write_log(format_args!("gozlem: rapor {}", dir.display()));
     }
+    if std::env::var("VICTORY_CLEAN_EXIT").as_deref() != Ok("0") {
+        if let Some(f) = ON_EXIT.get() {
+            f();
+        }
+    }
     unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
     std::process::abort()
 }
 
 static EXIT_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Temiz kapanış (Faz 1b, sızıntı): çıkışta, süreç sonlandırılmadan önce çağrılır (gfx: kuyrukları
+/// boşaltır, swap chain'i bırakır). `VICTORY_CLEAN_EXIT=0` atlar.
+pub static ON_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// Koşunun neden bittiği (raporun "Çıkış Nedeni"). İlk verilen kalır: bir çökmenin ardından
 /// gelen stop, çökmeyi örtmez.
