@@ -232,3 +232,8 @@ Kanıtlı:
 - Kare: 1745 dispatch, 5116 indirect execute, 3195 pipeline — gerçek dünya çizimi başlamış.
 Kanıtsız: hem yerel VRAM bütçeyi aşıyor hem RAM dolu; WDDM ikisi arasında sayfalıyor. Havuzu küçültmek tek başına yetmiyor.
 Sıradaki: paylaşımlı segmentin 4.5 GB'ının dökümü (hangi heap/kaynak PC segmentinde) ve yerel VRAM'in bütçe altında tutulması.
+
+## 30.11 18:50 — converter açık (run_0111)
+Kanıtlı:
+- run_0111 (VICTORY_STREAM_CONVERTER=1, tek değişken; kosu.sh varsayılanı 0): 155 s'de TAKILMA, 145 s'de kare 2185 (run_0108: 1952), istek 112k (aynı), kart tepe 8311/7249 MB.
+- Belirgin fark yok; varsayılan 0 kaldı. Donmayı değiştirmiyor.
