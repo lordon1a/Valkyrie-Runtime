@@ -9,6 +9,13 @@ Binding for every agent (Claude, Codex, Gemini, others) and every human. Read th
    it does not rest on one of them silently.
 3. Skim the newest file in `docs/handoffs/` and the last 10 commits (`git log --oneline -10`).
 4. If you will build or run: read `docs/RUNNING.md`.
+5. **Search for prior art before building anything.** This is not a solo project: many runtimes for this title
+   family exist and hold most answers. Check the local clones (read only) under `C:\CLLL\.calisma\`:
+   - `victory*`, `vw-runtime`, `vw-*`
+   - `alfred-source-audit`, `trustno1-src`, `leonida*`
+   - `native-runtime`, `native-runtime-notes`
+
+   Then check GitHub forks. Reuse and adapt (licence-compatible), and name the source in the commit.
 
 ## 2. End of a session (or when your limit is near)
 
