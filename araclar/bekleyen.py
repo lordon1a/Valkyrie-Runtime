@@ -266,6 +266,38 @@ def main():
                        f"kuyruk [+0xb]={b[0xb]} durum [+0xe0]={b[0xe0]} [+0xf0]={struct.unpack_from('<I', b, 0xf0)[0]:#x} "
                        f"[+0x70]={struct.unpack_from('<H', b, 0x70)[0]} ardıl [+0x72]={b[0x72]} {succ} işlev? {name(struct.unpack_from('<Q', b, 0x10)[0])} {name(struct.unpack_from('<Q', b, 0x18)[0])}")
         out += refs(h, o)
+    # Every thread's last error (TEB+0x68) and registers: a thread retrying a failed call sleeps with it.
+    nt = C.WinDLL("ntdll")
+
+    class TBI(C.Structure):
+        _fields_ = [("ExitStatus", C.c_long), ("TebBaseAddress", C.c_void_p), ("Pid", C.c_void_p), ("Tid", C.c_void_p),
+                    ("Affinity", C.c_void_p), ("Priority", C.c_long), ("BasePriority", C.c_long)]
+    out.append("\n== son hatalar (TEB+0x68), sıfır olmayanlar")
+    for t2 in O.threads(pid):
+        h2 = k32.OpenThread(0x0040 | 0x0008 | 0x0002, False, t2)
+        if not h2:
+            continue
+        tbi = TBI()
+        if nt.NtQueryInformationThread(C.c_void_p(h2), 0, C.byref(tbi), C.sizeof(tbi), None) != 0 or not tbi.TebBaseAddress:
+            continue
+        le = read(h, tbi.TebBaseAddress + 0x68, 4)
+        k32.SuspendThread(h2)
+        C.c_uint32.from_address(ctx + 0x30).value = 0x100003
+        k32.GetThreadContext(h2, C.c_void_p(ctx))
+        k32.ResumeThread(h2)
+        rr = {n: C.c_uint64.from_address(ctx + o).value for n, o in [("rbx", 0x90), ("rsi", 0xA8), ("rdi", 0xB0), ("r12", 0xD8), ("r14", 0xE8), ("rsp", 0x98)]}
+        sp = rr["rsp"]
+        st = b""
+        while len(st) < 0x4000:
+            n3 = 0x1000 - (sp + len(st)) % 0x1000
+            b3 = read(h, sp + len(st), n3)
+            if not b3:
+                break
+            st += b3
+        rets = [name(struct.unpack_from("<Q", st, i)[0]) for i in range(0, len(st) - 7, 8)
+                if GAME <= struct.unpack_from("<Q", st, i)[0] < GAME + 0x10000000][:6]
+        if le and struct.unpack("<I", le)[0]:
+            out.append(f"  iş parçacığı {t2}: son hata {struct.unpack('<I', le)[0]} " + " ".join(f"{k}={v:#x}" for k, v in rr.items()) + f" yığında {rets}")
     res = os.path.join(O.LOGS, ad + ".bekleyen.txt")
     with open(res, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
