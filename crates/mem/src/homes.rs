@@ -9,7 +9,8 @@
 //! - the slow form, every bind counted (`home_for`): a commit's PC memory opened as a heap
 //!   (`OpenExistingHeapFromAddress`), or a placeholder page's section opened as a heap
 //!   (`OpenExistingHeapFromFileMapping`), each with one buffer over it (a section's home runs
-//!   only as far as the view, `contiguous`). By kind: the coherent pools are read-back memory
+//!   only as far as the view, `contiguous`); a commit over 64 MiB is opened per chunk when
+//!   `VICTORY_MEM_CHUNKED_OPEN=1` (`chunks`). By kind: the coherent pools are read-back memory
 //!   (the card writes, the processor reads); anything else here is a gap, named by its count.
 
 //!
@@ -17,11 +18,16 @@
 //! when it is set (no driver call per bind).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::Home;
+
+mod chunks;
+mod coverage;
+use coverage::Coverage;
+pub(crate) use coverage::enabled as nonlocal_census_enabled;
 
 /// The home of a game GPU address.
 #[derive(Clone, Debug)]
@@ -37,6 +43,7 @@ pub struct GpuHome {
     /// 0: card memory. Else PC memory the card reads over the bus: 1 + the class of the region
     /// it lies in (`card_reads` counts the bytes bound there).
     pub pc: u8,
+    pub(crate) coverage: Option<(Arc<Coverage>, Access)>,
 }
 
 impl GpuHome {
@@ -111,7 +118,7 @@ impl Entry {
     }
     fn at(&self, base: usize, va: usize) -> GpuHome {
         let offset = self.offset + (va - base) as u64;
-        GpuHome { resource: self.res.0.clone(), offset, gpu: if self.gpu != 0 { self.gpu + offset } else { 0 }, contiguous: (base + self.len - va) as u64, pc: self.pc }
+        GpuHome { resource: self.res.0.clone(), offset, gpu: if self.gpu != 0 { self.gpu + offset } else { 0 }, contiguous: (base + self.len - va) as u64, pc: self.pc, coverage: None }
     }
 }
 
@@ -123,9 +130,16 @@ static OUTER: RwLock<Vec<(usize, Entry)>> = RwLock::new(Vec::new());
 #[derive(Default)]
 struct Opened {
     /// Commits opened as heaps for the card (slow form), by region base.
-    regions: HashMap<usize, Res>,
+    regions: HashMap<usize, Arc<OpenedBuffer>>,
     /// Sections opened as heaps, by section id.
-    sections: HashMap<usize, Res>,
+    sections: HashMap<usize, Arc<OpenedBuffer>>,
+    /// Chunks of commits opened as heaps (`chunks`), by (region base, first chunk, last chunk).
+    chunks: HashMap<(usize, usize, usize), Arc<OpenedBuffer>>,
+}
+
+struct OpenedBuffer {
+    resource: Res,
+    coverage: Option<Arc<Coverage>>,
 }
 
 static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
@@ -203,7 +217,34 @@ fn pc_class(va: usize) -> u8 {
 /// meter (per second) and in `slow_line` (the run). An upper bound per bind, not bytes fetched;
 /// reads with no bind (raw addresses in ray walks, mesh programs' buffer reads) are not here.
 pub fn card_reads(h: &GpuHome, bytes: u64, use_: Use) {
+    if bytes != 0 {
+        observe(h, bytes);
+    }
     reads(h.pc, bytes, use_);
+}
+
+fn observe(h: &GpuHome, bytes: u64) {
+    if let Some((coverage, access)) = &h.coverage {
+        coverage.observe(h.offset, bytes, h.contiguous, *access);
+    }
+}
+
+pub(crate) fn report_nonlocal_coverage() {
+    let reports = {
+        let opened = OPENED_HEAPS.lock().unwrap();
+        let Some(opened) = opened.as_ref() else { return };
+        let mut v: Vec<String> = [("region", &opened.regions), ("section", &opened.sections)]
+            .into_iter()
+            .flat_map(|(backing, buffers)| {
+                buffers.iter().filter_map(move |(&key, b)| b.coverage.as_ref()?.report(key, backing))
+            })
+            .collect();
+        v.extend(opened.chunks.iter().filter_map(|(&(base, first, _), b)| b.coverage.as_ref()?.report(base + first * chunks::chunk(), "chunk")));
+        v
+    };
+    for report in reports {
+        host::log!("{report}");
+    }
 }
 
 fn reads(pc: u8, bytes: u64, use_: Use) {
@@ -358,12 +399,15 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
         *g = keep;
         gone
     };
-    let opened: Vec<Res> = {
+    let opened: Vec<Arc<OpenedBuffer>> = {
         let mut g = OPENED_HEAPS.lock().unwrap();
         match g.as_mut() {
             Some(h) => {
                 let keys: Vec<usize> = h.regions.keys().copied().filter(|&b| b >= va && b < end).collect();
-                keys.into_iter().filter_map(|b| h.regions.remove(&b)).collect()
+                let mut v: Vec<Arc<OpenedBuffer>> = keys.into_iter().filter_map(|b| h.regions.remove(&b)).collect();
+                let keys: Vec<(usize, usize, usize)> = h.chunks.keys().copied().filter(|&(b, ..)| b >= va && b < end).collect();
+                v.extend(keys.into_iter().filter_map(|k| h.chunks.remove(&k)));
+                v
             }
             None => Vec::new(),
         }
@@ -397,9 +441,15 @@ pub fn home(game: u64) -> Option<GpuHome> {
 /// The home of game GPU address `game` for a bind of the given access. A home in PC memory is the
 /// slow form: every such bind is counted by class and access (`slow_line`), so a run proves zero.
 pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
+    lookup(game, access, 0)
+}
+
+fn lookup(game: u64, access: Access, bytes: u64) -> Option<GpuHome> {
     let va = game as usize;
-    let found = find(va, access);
-    if found.is_none() {
+    let found = find(va, access, bytes);
+    if let Some(h) = &found {
+        observe(h, bytes);
+    } else {
         if crate::region_at(va).is_some_and(|r| crate::resources::card_only(r.what)) {
             BEFORE_CARD.hit();
         } else {
@@ -428,8 +478,8 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     }) {
         return Some(h);
     }
-    home_for(game, access).map(|h| {
-        card_reads(&h, bytes, Use::Bind);
+    lookup(game, access, bytes).map(|h| {
+        reads(h.pc, bytes, Use::Bind);
         (h.gpu, h.contiguous)
     })
 }
@@ -439,14 +489,14 @@ pub fn gpu_address(game: u64) -> Option<u64> {
     home(game).map(|h| h.gpu)
 }
 
-fn at(r: &ID3D12Resource, offset: u64, contiguous: u64, pc: u8) -> GpuHome {
+fn at(buffer: Arc<OpenedBuffer>, offset: u64, contiguous: u64, pc: u8, access: Access) -> GpuHome {
     // No Entry here: dropping one hands its resource to the deferred release (a lookup lets go of nothing).
-    let buffer = unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
-    let gpu = if buffer { unsafe { r.GetGPUVirtualAddress() } } else { 0 };
-    GpuHome { resource: r.clone(), offset, gpu: if gpu != 0 { gpu + offset } else { 0 }, contiguous, pc }
+    let r = &buffer.resource.0;
+    let gpu = unsafe { r.GetGPUVirtualAddress() };
+    GpuHome { resource: r.clone(), offset, gpu: if gpu != 0 { gpu + offset } else { 0 }, contiguous, pc, coverage: buffer.coverage.clone().map(|c| (c, access)) }
 }
 
-fn find(va: usize, access: Access) -> Option<GpuHome> {
+fn find(va: usize, access: Access, need: u64) -> Option<GpuHome> {
     if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
         if va < b + e.len {
             return Some(e.at(b, va));
@@ -458,11 +508,12 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
         }
         return Some(e.at(*b, va));
     }
-    region_home(va, access)
+    region_home(va, access, need)
 }
 
-/// The slow form's home of `va`: its region's PC memory opened as a heap.
-fn region_home(va: usize, access: Access) -> Option<GpuHome> {
+/// The slow form's home of `va`, for a bind of `need` bytes (0: unsized): its region's PC memory
+/// opened as a heap (a commit over 64 MiB: the chunks the bind touches, `chunks`).
+fn region_home(va: usize, access: Access, need: u64) -> Option<GpuHome> {
     let region = crate::region_at(va)?;
     // A commit only the card uses: its home is the card resource made over it, none before.
     if crate::resources::card_only(region.what) {
@@ -475,8 +526,11 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     slow_bind(region.what, access);
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
-            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev, region.what)?;
-            Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
+            if let Some(h) = chunk_home(&region, va, access, need, &dev) {
+                return Some(h);
+            }
+            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, region.what, &dev)?.0;
+            Some(at(r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va), access))
         }
         Home::Placeholder | Home::Part => {
             // TEŞHİS (30.11, sızıntı A/B): VICTORY_SECTION_HEAPS=0 bölümleri kart için açmaz.
@@ -504,10 +558,10 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 }
             }
             let r = match own {
-                Some(base) => opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(base as _) }, pages * crate::PAGE as u64, &dev, "bölüm (placeholder/parça), adresle")?,
-                None => opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev, "bölüm (placeholder/parça)")?,
+                Some(base) => opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(base as _) }, pages * crate::PAGE as u64, "bölüm (placeholder/parça), adresle", &dev)?.0,
+                None => opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, "bölüm (placeholder/parça)", &dev)?.0,
             };
-            Some(at(&r, off, left as u64, pc_class(va)))
+            Some(at(r, off, left as u64, pc_class(va), access))
         }
     }
 }
@@ -552,7 +606,11 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
         }
     }
     let outer = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer);
-    let found = outer.or_else(|| access.and_then(|a| region_home(va, a)).filter(|h| h.contiguous >= len));
+    let found = outer.or_else(|| {
+        let h = region_home(va, access?, len)?;
+        observe(&h, len);
+        (h.contiguous >= len).then_some(h)
+    });
     if found.is_some() && inner.is_some() && access.is_some() {
         COVERING_OVER_INNER.hit();
     }
@@ -584,19 +642,19 @@ pub fn release_opened() -> (usize, usize) {
     }
 }
 
-/// The buffer over an opened heap, opening it at the first ask.
-fn opened(
-    map: fn(&mut Opened) -> &mut HashMap<usize, Res>,
-    key: usize,
+/// The buffer over an opened heap, opening it at the first ask (true: opened now).
+fn opened<K: std::hash::Hash + Eq>(
+    map: fn(&mut Opened) -> &mut HashMap<K, Arc<OpenedBuffer>>,
+    key: K,
     open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
     size: u64,
-    dev: &ID3D12Device3,
     what: &'static str,
-) -> Option<ID3D12Resource> {
+    dev: &ID3D12Device3,
+) -> Option<(Arc<OpenedBuffer>, bool)> {
     let mut g = OPENED_HEAPS.lock().unwrap();
     let h = g.get_or_insert_with(Default::default);
     if let Some(r) = map(h).get(&key) {
-        return Some(r.0.clone());
+        return Some((r.clone(), false));
     }
     let made = open().and_then(|heap| buffer_over(dev, &heap, size));
     match made {
@@ -604,8 +662,9 @@ fn opened(
             OPENED.hit();
             // Teşhis (K1): zaten commit edilmiş PC belleği heap olarak açıldı; yeni commit değil, DXGI NON_LOCAL'da sayılır.
             crate::ledger::opened_existing(what, size);
-            map(h).insert(key, Res(r.clone()));
-            Some(r)
+            let b = Arc::new(OpenedBuffer { resource: Res(r), coverage: coverage::enabled().then(|| Arc::new(Coverage::new(size, what))) });
+            map(h).insert(key, b.clone());
+            Some((b, true))
         }
         Err(e) => {
             if OPEN_FAILED.hit() <= 16 {
@@ -614,6 +673,60 @@ fn opened(
             None
         }
     }
+}
+
+static CHUNKS_OPENED: host::Counter = host::Counter::new("mem: chunks of PC memory opened as Direct3D 12 heaps for the card (VICTORY_MEM_CHUNKED_OPEN=1)");
+static CHUNKS_JOINED: host::Counter = host::Counter::new("mem: heaps opened over several chunks for one bind across a chunk boundary (VICTORY_MEM_CHUNKED_OPEN=1)");
+static NO_DEVICE13: host::Counter = host::Counter::new("mem: chunked open asked with no ID3D12Device13 (OpenExistingHeapFromAddress1): commits opened whole");
+
+/// The chunked form of `region_home` for a commit (`chunks`): the heap over the chunks a bind of
+/// `need` bytes at `va` touches, opened at the first such bind. None when chunking is off, the
+/// commit is one chunk or less, or the device has no `OpenExistingHeapFromAddress1` (the caller
+/// then opens the whole commit, as before).
+fn chunk_home(region: &crate::Region, va: usize, access: Access, need: u64, dev: &ID3D12Device3) -> Option<GpuHome> {
+    if !chunks::enabled() {
+        return None;
+    }
+    let (first, last, lo, hi) = chunks::span(region.size, va - region.base, need)?;
+    let Ok(d13) = dev.cast::<ID3D12Device13>() else {
+        if NO_DEVICE13.hit() == 1 {
+            host::log!("mem: chunked open: no ID3D12Device13 (OpenExistingHeapFromAddress1): {} opened whole", region.what);
+        }
+        return None;
+    };
+    let (lo, hi) = (region.base + lo, region.base + hi);
+    let (r, new) = opened(|h| &mut h.chunks, (region.base, first, last), || unsafe { d13.OpenExistingHeapFromAddress1::<ID3D12Heap>(lo as _, hi - lo) }, (hi - lo) as u64, region.what, dev)?;
+    if new {
+        if first == last {
+            CHUNKS_OPENED.hit();
+        } else {
+            CHUNKS_JOINED.hit();
+        }
+        let (n, mib) = chunks_opened(region.base);
+        let m = chunks::count(region.size);
+        if first == last {
+            host::log!("mem: chunked open: {} chunk {first} opened ({} MiB), opened chunks {n} of {m} ({mib} MiB open)", region.what, chunks::chunk() >> 20);
+        } else {
+            host::log!("mem: chunked open: {} chunks {first}..={last} opened as one heap ({} MiB: a bind of {need} bytes at +{:#x} across a chunk boundary), opened chunks {n} of {m} ({mib} MiB open)", region.what, (hi - lo) >> 20, va - region.base);
+        }
+    }
+    Some(at(r, (va - lo) as u64, (hi - va) as u64, pc_class(va), access))
+}
+
+/// The distinct chunks of the commit at `base` covered by heaps opened over it, and the MiB those
+/// heaps hold (overlaps counted in each: what the card's budget is charged).
+fn chunks_opened(base: usize) -> (usize, u64) {
+    let g = OPENED_HEAPS.lock().unwrap();
+    let Some(h) = g.as_ref() else { return (0, 0) };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut bytes = 0;
+    for (&(b, first, last), o) in &h.chunks {
+        if b == base {
+            seen.extend(first..=last);
+            bytes += unsafe { o.resource.0.GetDesc() }.Width;
+        }
+    }
+    (seen.len(), bytes >> 20)
 }
 
 fn buffer_over(dev: &ID3D12Device3, heap: &ID3D12Heap, size: u64) -> windows::core::Result<ID3D12Resource> {
@@ -688,5 +801,127 @@ mod tests {
         assert_eq!(UNFILLED.get(), before + 1);
         clear_outer_home(a);
         assert!(OUTER.read().unwrap().iter().all(|(b, _)| *b != a));
+    }
+
+    /// Copies `ranges` (heap offset, bytes) of each home's resource into one read-back buffer on
+    /// the card and returns what the card read.
+    fn card_read(dev: &ID3D12Device, ranges: &[(&GpuHome, u64)]) -> Vec<u8> {
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        let total: u64 = ranges.iter().map(|r| r.1).sum();
+        unsafe {
+            let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+            let desc = D3D12_RESOURCE_DESC { Width: total, ..buffer(dev, 1).GetDesc() };
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+            let rb = rb.unwrap();
+            let mut at = 0;
+            for (h, n) in ranges {
+                l.CopyBufferRegion(&rb, at, &h.resource, h.offset, *n);
+                at += n;
+            }
+            l.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            q.Signal(&f, 1).unwrap();
+            let e = CreateEventW(None, false, false, None).unwrap();
+            f.SetEventOnCompletion(1, e).unwrap();
+            WaitForSingleObject(e, INFINITE);
+            let mut out = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut out)).unwrap();
+            std::slice::from_raw_parts(out as *const u8, total as usize).to_vec()
+        }
+    }
+
+    fn width(h: &GpuHome) -> u64 {
+        unsafe { h.resource.GetDesc() }.Width
+    }
+
+    /// VICTORY_MEM_CHUNKED_OPEN=1 on the software renderer: a 200 MiB coherent pool stays one
+    /// allocation at the game's address (nothing re-made or copied); a bind opens only the chunk
+    /// it lies in (64 MiB + the 2 MiB tail); a bind into the tail stays in that chunk's heap; a
+    /// sized bind across a chunk boundary past the tail gets one heap over both chunks; the card
+    /// reads the game's bytes at every one of those homes; the game's release forgets them.
+    #[test]
+    fn chunked_open_opens_only_the_chunks_bound() {
+        use windows::Win32::System::Memory::*;
+        let _serial = crate::serial();
+        let m = 1usize << 20;
+        let dev = crate::card::probe::device(true);
+        crate::card::attach_device(&dev);
+        chunks::set_enabled(true);
+        let size = 200 * m;
+        let c = crate::virtual_alloc(0, size, 0x20003000, 0x183, 0x22004);
+        assert_ne!(c, 0);
+        let r = crate::region_at(c).unwrap();
+        assert_eq!((r.base, r.size, r.what), (c, size, "coherent pool"));
+        // The game's bytes: a pattern over the whole pool, written by the processor.
+        let pat = |o: usize| (o as u32).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_0000;
+        for o in (0..size).step_by(4) {
+            unsafe { *((c + o) as *mut u32) = pat(o) };
+        }
+        let bytes = |o: usize, n: usize| (o..o + n).step_by(4).flat_map(|o| pat(o).to_le_bytes()).collect::<Vec<u8>>();
+        let one_allocation = || {
+            (0..size).step_by(16 * m).all(|o| {
+                let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                unsafe { VirtualQuery(Some((c + o) as _), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+                mbi.AllocationBase as usize == c && mbi.State == MEM_COMMIT
+            })
+        };
+        assert!(one_allocation());
+
+        let h1 = home((c + 64 * m + 0x40) as u64).expect("chunk 1 opened");
+        assert_eq!((width(&h1), h1.offset, h1.contiguous), ((66 * m) as u64, 0x40, (66 * m - 0x40) as u64));
+        assert_eq!(chunks_opened(c), (1, 66), "a bind opens only its chunk");
+        let h0 = home((c + 0x1230) as u64).expect("chunk 0 opened");
+        assert_eq!((width(&h0), h0.offset), ((66 * m) as u64, 0x1230));
+        assert_eq!(chunks_opened(c), (2, 132));
+        assert_eq!(home((c + 0x8000) as u64).map(|h| h.resource == h0.resource), Some(true), "a chunk is opened once");
+        // Into the tail: the chunk's own heap holds the next chunk's first 2 MiB.
+        let t = home_covering((c + 64 * m - 0x1000) as u64, m as u64, Access::Read).unwrap();
+        assert!(t.resource == h0.resource && t.contiguous >= m as u64);
+        assert_eq!(chunks_opened(c), (2, 132));
+        // Across the boundary of chunks 1 and 2, past the tail: one heap over both.
+        let x = 128 * m - 0x1000;
+        let j = home_covering((c + x) as u64, (4 * m) as u64, Access::Read).expect("one home across the chunk boundary");
+        assert_eq!((width(&j), j.offset), ((130 * m) as u64, (x - 64 * m) as u64));
+        assert!(j.contiguous >= (4 * m) as u64);
+        assert_eq!(chunks_opened(c), (3, 262), "chunk 3 never bound: not opened");
+        // Unsized there: the chunk's own heap, contiguous to its tail's end.
+        let u = home((c + x) as u64).unwrap();
+        assert!(u.resource == h1.resource && u.contiguous == (0x1000 + 2 * m) as u64);
+
+        // What the card reads at those homes is the game's bytes, unmoved.
+        let got = card_read(&dev, &[(&h0, 4096), (&h1, 4096), (&t, m as u64), (&j, (4 * m) as u64)]);
+        let want: Vec<u8> = [bytes(0x1230, 4096), bytes(64 * m + 0x40, 4096), bytes(64 * m - 0x1000, m), bytes(x, 4 * m)].concat();
+        assert!(got == want, "the card reads the game's bytes at every chunk's home");
+        assert!(one_allocation(), "the pool is still one allocation at the game's address");
+
+        // The game's release forgets the chunks' heaps.
+        crate::freed(c, 0, 0x8000);
+        assert_eq!(chunks_opened(c), (0, 0));
+        drop((h0, h1, t, j, u)); // the last holders of the heaps opened over the pool
+        unsafe { VirtualFree(c as _, 0, MEM_RELEASE).unwrap() };
+        chunks::set_enabled(false);
+    }
+
+    /// Chunking off (the default without VICTORY_LOW_RAM=1): the whole commit is opened at its
+    /// first bind, as before.
+    #[test]
+    fn chunked_open_off_opens_the_whole_commit() {
+        use windows::Win32::System::Memory::*;
+        let _serial = crate::serial();
+        let m = 1usize << 20;
+        let dev = crate::card::probe::device(true);
+        crate::card::attach_device(&dev);
+        chunks::set_enabled(false);
+        let c = crate::virtual_alloc(0, 200 * m, 0x20003000, 0x183, 0x22004);
+        let h = home((c + 64 * m + 0x40) as u64).unwrap();
+        assert_eq!((width(&h), h.offset, h.contiguous), ((200 * m) as u64, (64 * m + 0x40) as u64, (136 * m - 0x40) as u64));
+        assert_eq!(chunks_opened(c), (0, 0));
+        crate::freed(c, 0, 0x8000);
+        drop(h);
+        unsafe { VirtualFree(c as _, 0, MEM_RELEASE).unwrap() };
     }
 }

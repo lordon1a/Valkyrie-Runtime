@@ -79,8 +79,15 @@ pub(crate) struct Rel {
 }
 
 pub(crate) static REL: Mutex<Option<Rel>> = Mutex::new(None);
-/// Sent pages waiting their time: (section, page, sent at).
-static PENDING: Mutex<VecDeque<(usize, usize, Instant)>> = Mutex::new(VecDeque::new());
+/// Sent pages waiting their time: (pool page index, sent at). Kept as the pool's index so
+/// `sent` takes no lock of mem's: it is called under stream's wire lock for every sent page,
+/// and the wire lock waited for mem's state while this worker held it (yr-1201-0339: the wire
+/// lock's report step held it 27 s of 150).
+static PENDING: Mutex<VecDeque<(u32, Instant)>> = Mutex::new(VecDeque::new());
+/// Pages released per hold of mem's state: the game's map and unmap wait for it meanwhile.
+const PER_HOLD: usize = 16;
+static HOLD_US: host::Counter = host::Counter::new("mem: release on send: microseconds the release worker held mem's state");
+static LONGEST_HOLD_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn file() -> Option<File> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -112,47 +119,63 @@ fn offset(sec: usize, k: usize) -> u64 {
     ((sec as u64) << 36) + (k * PAGE) as u64
 }
 
-/// `stream` sent pool page (section, byte offset): released after `after()` if still there.
-pub(crate) fn sent(sec: usize, off: u64) {
+/// `stream` sent pool page `index`: released after `after()` if still there. No lock of mem's.
+pub(crate) fn sent(index: u32) {
     static START: Once = Once::new();
     START.call_once(|| {
         let _ = std::thread::Builder::new().name("mem-release".into()).spawn(worker);
     });
-    PENDING.lock().unwrap().push_back((sec, off as usize / PAGE, Instant::now()));
+    PENDING.lock().unwrap().push_back((index, Instant::now()));
+}
+
+/// The longest hold of mem's state by the release worker, in microseconds (for the minute report).
+pub(crate) fn longest_hold_us() -> u64 {
+    LONGEST_HOLD_US.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn worker() {
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        let due: Vec<(usize, usize)> = {
+        let due: Vec<u32> = {
             let mut p = PENDING.lock().unwrap();
             let mut v = Vec::new();
-            while p.front().is_some_and(|e| e.2.elapsed() >= after()) && v.len() < 1024 {
-                let e = p.pop_front().unwrap();
-                v.push((e.0, e.1));
+            while p.front().is_some_and(|e| e.1.elapsed() >= after()) && v.len() < 1024 {
+                v.push(p.pop_front().unwrap().0);
             }
             v
         };
-        if due.is_empty() {
-            continue;
-        }
-        let mut s = crate::state();
-        let mut g = REL.lock().unwrap();
-        let rel = g.get_or_insert_with(Default::default);
-        if rel.file.is_none() {
-            rel.file = file();
-            if rel.file.is_none() {
-                return;
+        let Some(w) = crate::pool_windows() else { continue };
+        // In small holds: between them the game's threads take mem's state.
+        for chunk in due.chunks(PER_HOLD) {
+            let t = Instant::now();
+            {
+                let mut s = crate::state();
+                let mut g = REL.lock().unwrap();
+                let rel = g.get_or_insert_with(Default::default);
+                if rel.file.is_none() {
+                    rel.file = file();
+                    if rel.file.is_none() {
+                        return;
+                    }
+                    static HANDLER: Once = Once::new();
+                    HANDLER.call_once(|| unsafe {
+                        AddVectoredExceptionHandler(1, Some(touched));
+                    });
+                }
+                for &index in chunk {
+                    let at = s.pages.page_number(w.section, index as u64).and_then(|p| s.pages.lookup(p));
+                    match at {
+                        Some((sec, off)) if s.pages.release_page(sec, off as usize / PAGE, rel) => {}
+                        _ => {
+                            SKIPPED.hit();
+                        }
+                    }
+                }
             }
-            static HANDLER: Once = Once::new();
-            HANDLER.call_once(|| unsafe {
-                AddVectoredExceptionHandler(1, Some(touched));
-            });
-        }
-        for (sec, k) in due {
-            if !s.pages.release_page(sec, k, rel) {
-                SKIPPED.hit();
-            }
+            let us = t.elapsed().as_micros() as u64;
+            HOLD_US.add(us);
+            LONGEST_HOLD_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
+            std::thread::yield_now();
         }
     }
 }

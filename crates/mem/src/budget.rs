@@ -183,6 +183,15 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         host::meter::gauge("host: Rust heap live MB", heap as f64);
         host::meter::gauge("host: Rust heap in blocks of 1 MB or more MB", heap_big as f64);
         host::meter::gauge("host: Rust heap peak MB", heap_peak as f64);
+        host::meter::gauge("mem: release worker longest hold of mem's state ms", crate::release::longest_hold_us() as f64 / 1000.0);
+        if crate::homes::nonlocal_census_enabled() {
+            crate::homes::report_nonlocal_coverage();
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared) }.is_ok() {
+                host::meter::gauge("mem: card shared segment in use MB", (shared.CurrentUsage >> 20) as f64);
+                host::meter::gauge("mem: card shared segment budget MB", (shared.Budget >> 20) as f64);
+            }
+        }
         // The gauges reach the meter's line each second; the whole line goes to the log each minute.
         if minute.is_none_or(|m| m.elapsed().as_secs() >= 60) {
             minute = Some(std::time::Instant::now());

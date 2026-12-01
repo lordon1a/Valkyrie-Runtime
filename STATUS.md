@@ -294,3 +294,20 @@ Sıradaki karar: (a) akış tile heap'lerini kart bütçesine göre sınırla/ge
 Hedef: D7 release on send, C aşaması — karta geçmiş ve birkaç saniye dokunulmamış sayfanın RAM'deki aslını bırak (sayfa section'ını kapat), işlemci dokunursa karttaki kopyadan geri getir.
 Kanıt ölçütü: aynı 150 s koşuda süreç özel belleği ve boş RAM (olcer/defter), donmanın kalkması (ozet), kare doğruluğu korunur.
 Adımlar: 1) B aşamasını (VICTORY_POOL_SPLIT=1) tek başına koştur, çalışıyor mu. 2) C: bırakma. 3) C: dokununca karttan geri getirme. 4) ölçüm.
+
+## 01.12 03:55 — yükleme yavaşlığı ölçümü (hedef: 1 saatte sıkıntının yerini bul)
+- Kanıtlı (yr-1201-0323/0335/0339): yüklemede stream'in wire kilidi saniyenin ~%90'ı tutuluyor; B-only (0308) koşusunda da aynı. Takılmanın sebebi bu kilit, Tek Ev değil.
+- Kanıtlı (0339, kilit içi süre ölçümü): doku tanımı kilit içinde: kart dokusu yapımı 6.6 s, havuza bildirme 12.2 s, rapor 15.9 s; varış (arrival) raporu 11.0 s. En büyük pay "rapor" adımı.
+- Kanıtlı (kod): rapor adımı her gönderilen sayfa için mem'in state kilidini 2 kez alıyordu (pool_page_number, page_of); Tek Ev bırakma işçisi state'i tek seferde 1024 sayfaya kadar (dosya yazımı dahil) tutuyordu.
+- Yapıldı: NR cbc3478 (kopya kuyruğu tek gönderici, kilit dışında) port edildi — kilit doluluğunu değiştirmedi (0335). NR 0157462+d77c17f (census + chunked open) port edildi, varsayılan kapalı, henüz ölçülmedi.
+- Yapıldı: release::sent artık yalnız havuz indeksini kuyruğa atar (mem kilidi yok); işçi 16 sayfalık tutuşlarla bırakır, tutuş süresi ölçülür. Ölçüm koşusu çalışıyor.
+- Karelerde (0323): yükleme ekranı resmi doğru çiziliyor.
+
+## 01.12 04:27 — 1 saatlik ölçüm hedefinin sonucu
+- Kanıtlı (0344/0352 olcer): yüklemede asıl yavaşlık RAM taşması: saniyede 17-52 bin sayfa diskten geri okunuyor, boş RAM 113-414 MB. Bütün koşularda var (B-only dahil). wire kilidi doluluğu bunun belirtisi (kilit tutan iş sayfa beklerken herkes bekliyor).
+- Kanıtlı (0347 census): kartın paylaşılan bölümü (sabitlenmiş RAM) açılıştan 20 s içinde 3.4 GB; çoğu oyunun belleğinin karta açılan parçaları. 64 MB'lık parçada kart yalnız 1-14 sayfa (1056'dan) okuyor.
+- Yapıldı ve ölçüldü (0352): VICTORY_MEM_CHUNK_MB=4 ile paylaşılan bölüm 3.6→2.9 GB, coherent pool açılanı 528→120 MB, diskten sayfa/s 24k→17k. Tek Ev'e uygun (veri tek yerde; yalnız karta açılan pencere küçüldü).
+- Kanıtlı (0344/0352): ~140 s'de kart yereli 7.08 GB'a (bütçe 7.25) ulaşıyor ve 15 s donma geliyor. İkinci duvar: kartta stream tile heap 2.5 GB + oyunun kaynakları 2.27 GB + yerinde dokular 0.56 GB.
+- Kareler (0323, 0352): yükleme ekranı resimleri doğru ve sırayla değişiyor.
+- Sıradaki: (1) kart yereli bütçe sınırında stream kopyalarını geri bırakma (kartta da tek ev: havuz kadar), (2) write-only pool hâlâ 1 GB açık — kartın okuduğu aralığa göre aç, (3) present readback 316 MB paylaşılan — küçült.
+- Park: wire kilidi içindeki "pool told" 10 s, "card texture made" 6 s.
