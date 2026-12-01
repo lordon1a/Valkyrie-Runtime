@@ -254,6 +254,13 @@ def main():
             b = read(h, t, 0x100) if t else None
             if not b:
                 continue
+            f0 = struct.unpack_from("<I", b, 0xf0)[0]
+            if f0 not in (0, 1, 2):  # game+0x500a0f0 writes 1 (ready) or 2 (waits on predecessors) each frame
+                bb = read(h, t, 0x200) or b""
+                out.append(f"  !! görev {k} {t:#x} [+0xf0]={f0:#x} öncül [+0xc9]={b[0xc9]} [+0xca]={b[0xca]} [+0xcb]={b[0xcb]} [+0xcc]={b[0xcc]} durum [+0xe0]={b[0xe0]} [+0xf5..f7]={b[0xf5]},{b[0xf6]},{b[0xf7]}")
+                for o2 in range(0, len(bb), 0x20):
+                    ws = struct.unpack_from("<4Q", bb.ljust(o2 + 0x20, bytes(1)), o2)
+                    out.append(f"      +{o2:#05x}: " + " ".join(name(w) if GAME <= w < GAME + 0x10000000 else f"{w:016x}" for w in ws))
             succ = [hex(struct.unpack_from("<Q", b, 0x78 + 8 * j)[0]) for j in range(min(b[0x72], 4))]
             out.append(f"  {k:2} {t:#x} vt {name(struct.unpack_from('<Q', b, 0)[0])} önündeki [+8]={struct.unpack_from('<H', b, 8)[0]} "
                        f"kuyruk [+0xb]={b[0xb]} durum [+0xe0]={b[0xe0]} [+0xf0]={struct.unpack_from('<I', b, 0xf0)[0]:#x} "
