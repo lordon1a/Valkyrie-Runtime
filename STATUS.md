@@ -324,3 +324,9 @@ Adımlar: 1) B aşamasını (VICTORY_POOL_SPLIT=1) tek başına koştur, çalı�
 - Kanıtlı (0416 örnekleyici, araclar/ornekle.py): takılmada 122 iş parçacığının hepsi %85+ beklemede; oyunda sıcak döngü yok. Oyun bizden bir şey bekliyor (ne olduğu bulunmadı).
 - Kanıtlı (0412): başka bir kilitlenme: kart kuyruğu işlemci hücresi 38'i bekliyor, bellek 38 okuyor ama çit 37 (kapı kancası bu yapıda kurulu değil; hücre yalnız oyunun bir sonraki gönderiminde kontrol ediliyordu). Yapıldı: gfx hücre yoklayıcı (1 ms, VICTORY_CELL_POLL=0 kapatır). 0416'da bu kilitlenme olmadı; yoklayıcının düzelttiği henüz görülmedi.
 - Sıradaki: kapıdan sonraki 30 s'de oyunun beklediği şeyi bul: oyun iş parçacıklarının beklediği nesneleri (game+0x166245a semaforları, +0x1ad0e0f olayları) kimin sinyallediğini izle; ornekle.py'ye çağıran yığını ekle.
+
+## 01.12 04:25 — kapıdan sonra ana iş parçacığı neyi bekliyor (byte düzeyi)
+- Kanıtlı (0416 wait satırları): ana iş parçacığı 5160, 134.6 s'den beri game+0x258ae06'da yaratılmış bir olayı SÜRESİZ bekliyor; çağıran game+0x509898d.
+- Kanıtlı (söküm, araç scratch dis.py): game+0x5098940 = "bekleyen işler bitsin" beklemesi: sayaç [obj+0x48] 0 değilse `lock xadd 0x80000000`, sonra [obj+0x50]'deki olayı bekler, sonra sayacı sıfırlar. Aynı kalıp game+0x1a3ac64 ve +0x509b6e9'da (üç bekleme yeri).
+- Tahmin: [obj+0x48] sayacını düşürüp olayı tetikleyecek iş hiç bitmiyor. İşçiler boşta (olay +0x1ad0e0f), yükleme istekleri bitmiş; kart kopyaları sürüyor. Bitmeyen işin kart tamamlaması (çit/sorgu) ya da bizim cevaplamadığımız zaman uyumsuz bir çağrı olması muhtemel.
+- Sıradaki: sayacı azaltan yeri bul (obj+0x48'e lock dec/xadd -1 ve +0x50 SetEvent); kapıdan sonra obj'nin adresini wait satırındaki rcx'ten al, donanım izleme noktası (DR0) ile o sayaca kimin yazdığını yakala.
