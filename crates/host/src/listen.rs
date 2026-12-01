@@ -522,6 +522,11 @@ pub fn set_describer(f: fn(usize) -> String) {
     let _ = DESCRIBER.set(f);
 }
 
+/// What the describer (mem) knows of `va`, or nothing if none is set.
+pub(crate) fn describe_addr(va: usize) -> String {
+    DESCRIBER.get().map_or_else(String::new, |f| f(va))
+}
+
 const REGS: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
 
 /// A register of the CONTEXT at `ctx` (Rax at 0x78, then the CONTEXT's order).

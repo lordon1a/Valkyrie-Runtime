@@ -17,10 +17,16 @@
 //! released page back first (`Pages::split_page`), so mem's book of views never changes while a
 //! page is released. Lock order: mem's state, then `REL`; the fault handler takes only `REL`.
 //!
-//! Known gap: a kernel write into a released page (a `ReadFile` straight into the pool) fails
-//! instead of faulting. Counted by the game's own failure if it happens; not seen yet.
+//! Kernel I/O (01.12, `VICTORY_IO_MATERIALIZE`, on): a kernel write into a released page (a
+//! `ReadFile` straight into the pool) does not fault: Windows fails the read with
+//! ERROR_NOACCESS (998). The game's file reader (game+0x314200, Bink2's streams) retries any error
+//! but 6/38/87 every 1 ms holding its lock game+0x78f5e00, so the job queue behind it froze
+//! (yr-1201-0441..0527: every stall with stage C on, none without). Now host's ReadFile and
+//! WriteFile tell `io_prepare` their buffer first: every page in it is marked `io`, brought back
+//! if released, and never released again. A mark, not a pin for the call: reads are overlapped
+//! (997) and the kernel writes after ReadFile returns.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::sync::{Mutex, Once};
@@ -59,6 +65,9 @@ static BACK_BY_TOUCH: host::Counter = host::Counter::new("mem: release on send: 
 static BACK_BY_MEM: host::Counter = host::Counter::new("mem: release on send: released pages brought back by mem's own use (map, unmap, read)");
 static SKIPPED: host::Counter = host::Counter::new("mem: release on send: sent pages not released (gone, or not page-by-page)");
 static VIEW_MOVES: host::Counter = host::Counter::new("mem: release on send: views of released pages mapped or unmapped without bringing them back");
+static BACK_BY_IO: host::Counter = host::Counter::new("mem: release on send: released pages brought back before kernel I/O (ReadFile/WriteFile)");
+static IO_MARKED: host::Counter = host::Counter::new("mem: release on send: pages marked as kernel I/O buffers (never released)");
+static IO_KEPT: host::Counter = host::Counter::new("mem: release on send: sent pages kept because they are kernel I/O buffers");
 static FAILED: host::Counter = host::Counter::new("mem: release on send: releases or returns Windows refused");
 
 pub(crate) struct Released {
@@ -75,6 +84,8 @@ pub(crate) struct Rel {
     by_va: BTreeMap<usize, (usize, usize)>,
     /// Pages brought back by the fault handler, whose new section mem has not taken yet.
     back: HashMap<(usize, usize), usize>,
+    /// Page addresses a kernel read or write was given (`io_prepare`): never released.
+    io: HashSet<usize>,
     file: Option<File>,
 }
 
@@ -183,6 +194,10 @@ fn worker() {
 /// Pages: release page `k` of page-by-page section `sec` whose section is `h`, seen at `own`
 /// (mem's view) and `views` (the game's). Under mem's state and `REL`.
 pub(crate) fn release(sec: usize, k: usize, h: usize, own: usize, views: Vec<usize>, rel: &mut Rel) -> bool {
+    if !rel.io.is_empty() && views.iter().chain(std::iter::once(&own)).any(|v| rel.io.contains(v)) {
+        IO_KEPT.hit();
+        return false;
+    }
     let Some(f) = rel.file.as_ref() else { return false };
     let mut old = PAGE_PROTECTION_FLAGS(0);
     // No writer between the copy and the unmap: a touch now faults and waits for `REL`.
@@ -258,6 +273,37 @@ fn bring_back(sec: usize, k: usize, rel: &mut Rel) -> Option<usize> {
     Some(h.0 as usize)
 }
 
+fn io_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_IO_MATERIALIZE").as_deref() != Ok("0"))
+}
+
+/// host (ReadFile/WriteFile, before Windows): the kernel is about to write or read `[va, va+len)`.
+/// Every page in it is marked never to be released, and brought back if it is released now.
+/// Takes only `REL` (as the fault handler does), so it is safe on any game thread.
+pub(crate) fn io_prepare(va: usize, len: usize) {
+    if len == 0 || !on() || !io_on() {
+        return;
+    }
+    let Ok(mut g) = REL.lock() else { return };
+    // Made here if the worker has not run yet: a mark made now still keeps the page later.
+    let rel = g.get_or_insert_with(Default::default);
+    let first = va & !(PAGE - 1);
+    let end = va.saturating_add(len);
+    let mut page = first;
+    while page < end {
+        if rel.io.insert(page) {
+            IO_MARKED.hit();
+        }
+        if let Some(&(sec, k)) = rel.by_va.get(&page) {
+            if bring_back(sec, k, rel).is_some() {
+                BACK_BY_IO.hit();
+            }
+        }
+        page += PAGE;
+    }
+}
+
 /// mem (under its state): page (`sec`, `k`) is released or was brought back by a touch; its
 /// section handle now, the page present at every view.
 pub(crate) fn take_back(sec: usize, k: usize) -> Option<usize> {
@@ -331,4 +377,81 @@ unsafe extern "system" fn touched(p: *mut EXCEPTION_POINTERS) -> i32 {
     }
     BACK_BY_TOUCH.hit();
     -1 // EXCEPTION_CONTINUE_EXECUTION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn ReadFile(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut u8) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    /// A placeholder of one page with a page section mapped into it.
+    fn mapped_page(h: HANDLE) -> usize {
+        let va = unsafe { VirtualAlloc2(None, None, PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as usize;
+        assert_ne!(va, 0);
+        let at = unsafe { MapViewOfFile3(h, Some(GetCurrentProcess()), Some(va as _), 0, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None) }.Value as usize;
+        assert_eq!(at, va);
+        va
+    }
+
+    /// yr-1201-0441..0527: ReadFile into a released pool page failed with 998 and the game's
+    /// reader retried for ever. io_prepare brings the page back and keeps it.
+    #[test]
+    fn a_kernel_read_into_a_released_page_works_after_io_prepare() {
+        std::env::set_var("VICTORY_RELEASE_ON_SEND", "1");
+        std::env::set_var("VICTORY_POOL_SPLIT", "1");
+        let h = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, PAGE as u32, None) }.unwrap();
+        let own = mapped_page(h);
+        let game = mapped_page(h);
+        unsafe { std::ptr::write_bytes(own as *mut u8, 0x5a, PAGE) };
+
+        let (sec, k) = (61, 3); // file offset sec << 36: within NTFS limits
+        {
+            let mut g = REL.lock().unwrap();
+            let rel = g.get_or_insert_with(Default::default);
+            if rel.file.is_none() {
+                rel.file = file();
+            }
+            assert!(rel.file.is_some(), "page file");
+            assert!(release(sec, k, h.0 as usize, own, vec![game], rel), "the page is released (failed {})", FAILED.get());
+        }
+
+        let path = std::env::temp_dir().join(format!("io_prepare_test_{}.bin", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(&[0xc3u8; 4096]).unwrap();
+        let src = std::fs::File::open(&path).unwrap();
+        let read = |buf: usize| {
+            let mut got = 0u32;
+            let ok = unsafe { ReadFile(src.as_raw_handle() as isize, buf as *mut u8, 4096, &mut got, std::ptr::null_mut()) };
+            (ok, if ok == 0 { unsafe { GetLastError() } } else { got })
+        };
+
+        // The bug: the kernel's write into the placeholder fails, it does not fault.
+        assert_eq!(read(game), (0, 998), "ReadFile into a released page fails with ERROR_NOACCESS");
+
+        io_prepare(game + 0x100, 4096);
+        use std::os::windows::fs::FileExt;
+        let mut got = 0u32;
+        let ok = unsafe { ReadFile(src.as_raw_handle() as isize, game as *mut u8, 4096, &mut got, std::ptr::null_mut()) };
+        let _ = src.seek_read(&mut [0u8; 0], 0);
+        assert!(ok != 0 && got == 4096, "ReadFile works once the page is back");
+        let bytes = unsafe { std::slice::from_raw_parts(game as *const u8, PAGE) };
+        assert!(bytes[..4096].iter().all(|&b| b == 0xc3), "the read landed");
+        assert!(bytes[4096..].iter().all(|&b| b == 0x5a), "the rest came back from the page file");
+        assert_eq!(unsafe { *(own as *const u8).add(5000) }, 0x5a, "mem's view is back too");
+
+        // Marked: the worker never releases it again.
+        let back = REL.lock().unwrap().as_mut().unwrap().back.remove(&(sec, k)).expect("its new section");
+        {
+            let mut g = REL.lock().unwrap();
+            assert!(!release(sec, k, back, own, vec![game], g.as_mut().unwrap()), "an io page stays");
+        }
+        drop(src);
+        let _ = std::fs::remove_file(&path);
+    }
 }

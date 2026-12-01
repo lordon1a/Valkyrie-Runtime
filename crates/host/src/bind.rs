@@ -1393,6 +1393,7 @@ static UNMAPPED: crate::Counter = crate::Counter::new("host: paths on a drive no
 const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateFileW", || create_file_w as *const () as usize),
     ("ReadFile", || read_file as *const () as usize),
+    ("WriteFile", || write_file as *const () as usize),
     ("SetFilePointerEx", || set_file_pointer_ex as *const () as usize),
     ("GetFileSizeEx", || get_file_size_ex as *const () as usize),
     ("CloseHandle", || close_handle as *const () as usize),
@@ -1428,6 +1429,7 @@ unsafe extern "C" fn wstat64(p: *const u16, st: *mut c_void) -> i32 {
 extern "system" {
     fn CreateFileW(p: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, tmpl: isize) -> isize;
     fn ReadFile(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32;
+    fn WriteFile(h: isize, buf: *const u8, n: u32, wrote: *mut u32, ov: *mut [u32; 8]) -> i32;
     fn SetFilePointerEx(h: isize, to: i64, at: *mut i64, how: u32) -> i32;
     fn GetFileSizeEx(h: isize, size: *mut i64) -> i32;
     fn GetFileAttributesW(p: *const u16) -> u32;
@@ -1543,9 +1545,35 @@ unsafe extern "system" fn create_file_w(p: *const u16, access: u32, share: u32, 
 // The game's Windows file reads (VICTORY_ARCHIVE_LOG: archives' reads logged; otherwise passed
 // straight on). An overlapped read names its offset in the OVERLAPPED; a plain one reads at the
 // file's position.
+/// Told of every buffer the game hands ReadFile or WriteFile, before Windows gets it: the
+/// kernel's own access to a released pool page fails instead of faulting (mem::io_prepare brings
+/// it back and keeps it).
+pub static IO_HOOK: std::sync::OnceLock<fn(usize, usize)> = std::sync::OnceLock::new();
+static IO_FAILED: crate::Counter = crate::Counter::new("host: game ReadFile/WriteFile returned FALSE (not pending, not end of file)");
+
+/// The first failures of the game's file calls, with the error and buffer (a hidden retry loop
+/// shows here: yr-1201-0527's 998s did not).
+fn io_failed(what: &str, h: isize, buf: usize, n: u32, err: u32) {
+    if err == 997 || err == 38 {
+        return;
+    }
+    if IO_FAILED.hit() <= 16 {
+        log!("host: {what} failed: error {err}, handle {h:#x}, buffer {buf:#x}, {n} bytes ({})", crate::listen::describe_addr(buf));
+    }
+}
+
 unsafe extern "system" fn read_file(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32 {
+    if let Some(f) = IO_HOOK.get() {
+        f(buf as usize, n as usize);
+    }
     if crate::archlog::name(h as usize).is_none() {
-        return ReadFile(h, buf, n, read, ov);
+        let r = ReadFile(h, buf, n, read, ov);
+        if r == 0 {
+            let err = GetLastError();
+            io_failed("ReadFile", h, buf as usize, n, err);
+            SetLastError(err);
+        }
+        return r;
     }
     let off = if ov.is_null() {
         let mut at = 0i64;
@@ -1564,8 +1592,21 @@ unsafe extern "system" fn read_file(h: isize, buf: *mut u8, n: u32, read: *mut u
         crate::archlog::done(k, 0, "pending (ERROR_IO_PENDING: the OVERLAPPED's event signals it)", None);
     } else {
         crate::archlog::done(k, got, &format!("returned FALSE, error {err}"), None);
+        io_failed("ReadFile", h, buf as usize, n, err);
     }
     SetLastError(err);
+    r
+}
+unsafe extern "system" fn write_file(h: isize, buf: *const u8, n: u32, wrote: *mut u32, ov: *mut [u32; 8]) -> i32 {
+    if let Some(f) = IO_HOOK.get() {
+        f(buf as usize, n as usize);
+    }
+    let r = WriteFile(h, buf, n, wrote, ov);
+    if r == 0 {
+        let err = GetLastError();
+        io_failed("WriteFile", h, buf as usize, n, err);
+        SetLastError(err);
+    }
     r
 }
 unsafe extern "system" fn set_file_pointer_ex(h: isize, to: i64, at: *mut i64, how: u32) -> i32 {

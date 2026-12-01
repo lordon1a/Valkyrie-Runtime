@@ -821,6 +821,8 @@ pub fn exports() -> host::Exports {
     host::set_describer(describe);
     // The game's own VirtualFree comes here first (host's override), then goes to Windows.
     let _ = host::FREE_HOOK.set(freed);
+    // The game's ReadFile/WriteFile buffers: released pool pages come back first (release.rs).
+    let _ = host::IO_HOOK.set(release::io_prepare);
     &EXPORTS
 }
 

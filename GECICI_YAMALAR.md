@@ -43,3 +43,8 @@ Bunlar olmadan açık dünya 10 FPS'in üstüne çıkmaz:
 
 ## 01.12 teşhis kancası: oyunun iş tamamlama çağrıları (sys/jobs.rs, sites/sys.patches.txt)
 - Ne: game+0x5009b3e ve game+0x500b899'daki `call 0x145009bc0` call-hook ile sayılıyor (davranış aynı). Kaldırmak: sites/sys.patches.txt'yi sil.
+
+## IO işareti kalıcı (01.12, VICTORY_IO_MATERIALIZE)
+- Şu an: oyunun ReadFile/WriteFile'ına verilen her havuz sayfası "io" işaretleniyor ve bir daha hiç bırakılmıyor (yr-1201-1209: 6.249 sayfa ≈ 390 MB RAM'de kalıcı).
+- Risk: uzun oyunda okuyucu tamponları dolaştıkça işaretli sayfa sayısı büyür, Tek Ev C'nin kazancını yer.
+- Kalıcı yol: overlapped okumanın bitişini izleyip (OVERLAPPED olayı / GetOverlappedResult) işareti o zaman kaldırmak; ya da yalnız Bink'in sabit tamponlarını tanıyıp onları ayrı tutmak.

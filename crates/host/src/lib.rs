@@ -18,7 +18,7 @@ pub mod contract;
 mod crash;
 pub mod izle;
 pub use crash::{callers, on_trap, STALL_HOOK};
-pub use bind::{exe_base, FREE_HOOK};
+pub use bind::{exe_base, FREE_HOOK, IO_HOOK};
 mod listen;
 mod loadwatch;
 pub use crash::place;
