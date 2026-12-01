@@ -40,7 +40,13 @@ fn main() {
         let (r, s) = mem::release_opened();
         host::log!("mem: kapanış: açılan heap'ler bırakıldı: {r} adres, {s} bölüm");
     });
+    // RT_TAKILMA_BITIR=0 (01.12): takılma yalnız kaydedilir, koşu bitmez. Dünyaya geçişin ilk
+    // kareleri 15 s'den uzun sürebiliyor (NR gate6j: ikinci dünya karesi 31.6 s); 0352/0403 kapıda kesildi.
     let _ = gozlem::alarm::ON_STUCK.set(|t| {
+        if std::env::var("RT_TAKILMA_BITIR").as_deref() == Ok("0") {
+            host::log!("gozlem: {t} (RT_TAKILMA_BITIR=0: koşu sürüyor)");
+            return;
+        }
         let r = t.to_string();
         let _ = std::thread::Builder::new().name("rt-takilma".into()).spawn(move || host::end_run(&r));
     });

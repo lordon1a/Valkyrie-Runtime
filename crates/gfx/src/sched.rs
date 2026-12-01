@@ -111,6 +111,31 @@ pub(crate) fn cpu_cells() {
     }
 }
 
+static POLLED: host::Counter = host::Counter::new("gfx: cell fences signalled by the cell poller (the game wrote a processor cell and submitted nothing after)");
+
+/// The processor cells polled each millisecond (01.12, yr-1201-0412): the frame gate's writer
+/// hook has no site in this build, so a processor cell reached the card only at the game's next
+/// submit or signal. The game wrote 38, then waited for the card, which waited for the cell's
+/// fence (37): neither moved, and the game's watchdog ended the run 30 s later.
+/// `VICTORY_CELL_POLL=0` turns it off.
+fn cell_poller() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        if std::env::var("VICTORY_CELL_POLL").as_deref() == Ok("0") {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("gfx cell poller".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let before = CPU_SIGNALS.get();
+            cpu_cells();
+            let n = CPU_SIGNALS.get() - before;
+            if n > 0 {
+                POLLED.add(n);
+            }
+        });
+    });
+}
+
 // exe: X-442, X-551
 /// The frame gate's writer hook (a call-hook site after the game's flush job writes the gate; the
 /// hand-back names it): the processor's write has landed.
@@ -517,6 +542,9 @@ fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) 
     }
     if let Err(e) = unsafe { queue.Wait(&fence, value) } {
         host::log!("gfx: a queue wait on the cell at {at:#x} failed: {e}");
+    }
+    if !gpu {
+        cell_poller();
     }
 }
 

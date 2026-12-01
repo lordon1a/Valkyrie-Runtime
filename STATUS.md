@@ -311,3 +311,16 @@ Adımlar: 1) B aşamasını (VICTORY_POOL_SPLIT=1) tek başına koştur, çalı�
 - Kareler (0323, 0352): yükleme ekranı resimleri doğru ve sırayla değişiyor.
 - Sıradaki: (1) kart yereli bütçe sınırında stream kopyalarını geri bırakma (kartta da tek ev: havuz kadar), (2) write-only pool hâlâ 1 GB açık — kartın okuduğu aralığa göre aç, (3) present readback 316 MB paylaşılan — küçült.
 - Park: wire kilidi içindeki "pool told" 10 s, "card texture made" 6 s.
+
+## 01.12 04:10 — DÜZELTME: 128-134 s'deki "donma" kapı karesi (dünyaya geçiş)
+- Kanıtlı (0352, 0403): o saniyedeki tek kare 380 draw + 330 mesh + 3478 dispatch (yükleme karesi ~9 draw). NR notlarındaki "kapı" (first world frame); NR kapıya 186-293 s'de varıyordu, biz 128-134 s.
+- Kanıtlı: kapıdan sonra kart boşta (bütün kuyruklar bitmiş, kopya kuyruğu boş, yükleme istekleri 111k/111k bitmiş); oyun yeni iş göndermiyor. NR'deki "kart %100 meşgul" değil.
+- Kanıtlı: koşuları kendi gözlemcimiz bitiriyordu (15 s kare yok → end_run). RT_TAKILMA_BITIR=0 eklendi (takılma yalnız kaydedilir).
+- Kanıtlı (0359, kapıya varmadan): kart yereli 8.05 GB'a çıkıp bütçeyi aştı, oyun 30 fps sürdü (Windows taşırdı); 2800. karede yükleme ekranı kararıyor.
+
+## 01.12 04:22 — kapıdan sonra: oyunun bekçisi
+- Kanıtlı (0407, 0416): kapı karesi 134-149 s'de geliyor (370-380 draw, 330-341 mesh); sonra 30 s kare yok ve oyunun kendi bekçisi (game+0x2215c35, thread girişi +0x2215eca) 0 adresine yazıp çöküyor. NR gate6'daki durumun aynısı.
+- Kanıtlı (0407 takılma): kart boşta, akış istekleri hepsi bitmiş; kopya sayacı takılmada da ilerliyor (13308→19263). Kareler (0407 2010-2150): hâlâ yükleme ekranı resmi.
+- Kanıtlı (0416 örnekleyici, araclar/ornekle.py): takılmada 122 iş parçacığının hepsi %85+ beklemede; oyunda sıcak döngü yok. Oyun bizden bir şey bekliyor (ne olduğu bulunmadı).
+- Kanıtlı (0412): başka bir kilitlenme: kart kuyruğu işlemci hücresi 38'i bekliyor, bellek 38 okuyor ama çit 37 (kapı kancası bu yapıda kurulu değil; hücre yalnız oyunun bir sonraki gönderiminde kontrol ediliyordu). Yapıldı: gfx hücre yoklayıcı (1 ms, VICTORY_CELL_POLL=0 kapatır). 0416'da bu kilitlenme olmadı; yoklayıcının düzelttiği henüz görülmedi.
+- Sıradaki: kapıdan sonraki 30 s'de oyunun beklediği şeyi bul: oyun iş parçacıklarının beklediği nesneleri (game+0x166245a semaforları, +0x1ad0e0f olayları) kimin sinyallediğini izle; ornekle.py'ye çağıran yığını ekle.
