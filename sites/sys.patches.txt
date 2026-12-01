@@ -1,0 +1,4 @@
+# sys.patches.txt: teşhis yama yerleri (01.12): oyunun iş tamamlama işlevi game+0x5009bc0'ın iki çağrısı.
+# name rva length fnv1a64 [replacement]
+sys_job_done_a 0x5009b3e 5 1871264439d794ca call-hook  # call 0x145009bc0 (r9b=1)
+sys_job_done_b 0x500b899 5 712722b25a53efda call-hook  # call 0x145009bc0 (iş dizisi temizliği)

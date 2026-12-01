@@ -40,3 +40,6 @@ Bunlar olmadan açık dünya 10 FPS'in üstüne çıkmaz:
 - Koşu sırasındaki toplam ayak izi ≈ 15 GB: 10,3 GB süreç özel (kart belleği dahil: Windows her 64 MiB kart heap'ini commit'e sayıyor) + 4,7 GB section.
 - Koşu öncesinde diğer programlar ≈ 11 GB, sistem ≈ 5 GB tutuyor. Sınır 32,7 GB.
 - Dünya yüklemesi 86–148 s arasında PC KORUMA ile kapanıyor (run_0072, 0073, 0077).
+
+## 01.12 teşhis kancası: oyunun iş tamamlama çağrıları (sys/jobs.rs, sites/sys.patches.txt)
+- Ne: game+0x5009b3e ve game+0x500b899'daki `call 0x145009bc0` call-hook ile sayılıyor (davranış aynı). Kaldırmak: sites/sys.patches.txt'yi sil.
