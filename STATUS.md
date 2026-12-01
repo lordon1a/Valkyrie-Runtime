@@ -332,3 +332,4 @@ Adımlar: 1) B aşamasını (VICTORY_POOL_SPLIT=1) tek başına koştur, çalı�
 - Sıradaki: sayacı azaltan yeri bul (obj+0x48'e lock dec/xadd -1 ve +0x50 SetEvent); kapıdan sonra obj'nin adresini wait satırındaki rcx'ten al, donanım izleme noktası (DR0) ile o sayaca kimin yazdığını yakala.
 - Kanıtlı (söküm): bekleyen nesnenin sanal tablosu .rdata +0x6186300 (yuva +0x40 = game+0x50989b0: önce +0x98a70, sonra [obj+0x44c] adet alt nesne [obj+0x450] üzerinde +0x98a20). Alt nesne listesi olan büyük bir sınıf (alanlar +0x480'e kadar).
 - Araçlar (scratch, gerekirse araclar/'a alınır): dis.py (adres çevresi söküm), ara.py (bayt kalıbı arama), vt.py (sanal tablo ve komşuları).
+- Kanıtlı (0422 kontrol, Tek Ev C kapalı): kart yereli 8.0 GB, özel 18.3 GB; kart tek kareyi 4.7/10/45 s'de bitiriyor, kapıya düzgün varılmıyor, sonra oyunun bekçisi. Tek Ev C şart; kapı sonrası beklemenin sebebi C değil (C açıkken kart boşta, ana iş parçacığı iş sayacını bekliyor).
