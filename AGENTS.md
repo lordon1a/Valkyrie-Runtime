@@ -16,6 +16,13 @@ Binding for every agent (Claude, Codex, Gemini, others) and every human. Read th
    - `native-runtime`, `native-runtime-notes`
    - **`foxhound`** (readmet3xt-lab/foxhound, important): a VIctory fork that plays the world on RTX. It has a
      Series S profile with a VRAM limit and on-demand texture detail.
+   - **`kelvaroq`** (stellarr-studio/kelvaroq, important, 01.12): VIctory/victory-fork + public patch set
+     (`native/patches/0001-0064`), prologue ~10 fps at 4K on RTX 5080. Its new memory layer ("the game's
+     memory moves to the GPU, only CPU-touched pages move") is not public yet; `0063-uma.patch` holds the
+     in-place pool path. Notes that matter to us: opening a section as a GPU heap charges the whole section to
+     shared GPU memory (they bound it with 64 MiB slabs); a GPU heap keeps a section's commit alive after
+     every CPU view and handle are gone; one PC command list per game list cut driver command memory from GB to MB.
+     Read via `gh api`, read-only.
    - **`vktory`** (vktory6/VKtory, important): a VIctory fork on Linux + AMD with a direct Vulkan backend. Its
      `umem` makes all title memory GPU memory at the title's addresses (full One Home). Not portable to Windows,
      but read its `docs/learnings/` and `docs/ROADMAP.md` for principles and measured fixes.

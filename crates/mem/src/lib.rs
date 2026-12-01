@@ -50,6 +50,7 @@ pub mod ledger;
 pub mod residency;
 mod honest;
 mod pages;
+mod release;
 mod residue;
 mod resources;
 mod ring;

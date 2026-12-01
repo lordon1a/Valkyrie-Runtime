@@ -266,6 +266,8 @@ impl Pages {
             if let Some(handles) = &s.split {
                 unsafe {
                     for (k, &h) in handles.iter().enumerate() {
+                        // Tek Ev C: released (nothing behind it), or brought back by a touch.
+                        let h = if h == crate::release::RELEASED { crate::release::forget(id, k).unwrap_or(0) } else { h };
                         if h != 0 {
                             let _ = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: (s.own + k * PAGE) as _ }, MEM_PRESERVE_PLACEHOLDER);
                             let _ = CloseHandle(HANDLE(h as _));
@@ -300,6 +302,12 @@ impl Pages {
         let s = self.sections.get_mut(id)?.as_mut()?;
         let own = s.own;
         let handles = s.split.as_mut()?;
+        if handles[k] == crate::release::RELEASED {
+            // Tek Ev C: released; back at every view before mem uses it.
+            let h = crate::release::take_back(id, k)?;
+            handles[k] = h;
+            return Some(HANDLE(h as _));
+        }
         if handles[k] != 0 {
             return Some(HANDLE(handles[k] as _));
         }
@@ -325,6 +333,23 @@ impl Pages {
         handles[k] = h.0 as usize;
         SPLIT_PAGES_MADE.hit();
         Some(h)
+    }
+
+    /// Tek Ev C: release page `k` of page-by-page section `id` (sent to the card, untouched since).
+    pub(crate) fn release_page(&mut self, id: usize, k: usize, rel: &mut crate::release::Rel) -> bool {
+        let Some(s) = self.sections.get_mut(id).and_then(|s| s.as_mut()) else { return false };
+        let own = s.own + k * PAGE;
+        let Some(handles) = s.split.as_mut() else { return false };
+        if k >= handles.len() || handles[k] == 0 || handles[k] == crate::release::RELEASED {
+            return false;
+        }
+        let h = handles[k];
+        let views = self.views_of(id, (k * PAGE) as u64);
+        if !crate::release::release(id, k, h, own, views, rel) {
+            return false;
+        }
+        self.sections[id].as_mut().unwrap().split.as_mut().unwrap()[k] = crate::release::RELEASED;
+        true
     }
 
     pub(crate) fn section_flags(&self, id: usize) -> Option<u64> {
@@ -535,6 +560,13 @@ impl Pages {
             // Stage B: one view per page, each of its own page section.
             for k in 0..len / PAGE {
                 let (at, o) = (va + k * PAGE, off + (k * PAGE) as u64);
+                // Tek Ev C: a released page shown at one more address stays released.
+                let released = self.sections[sec].as_ref().and_then(|s| s.split.as_ref()).is_some_and(|h| h[o as usize / PAGE] == crate::release::RELEASED);
+                if released && crate::release::add_view(sec, o as usize / PAGE, at) {
+                    self.views.insert(at, View { len: PAGE, section: sec, offset: o });
+                    self.sections[sec].as_mut().unwrap().views += 1;
+                    continue;
+                }
                 let Some(h) = self.split_page(sec, o as usize / PAGE) else { return false };
                 let try_map = || unsafe { MapViewOfFile3(h, Some(process()), Some(at as _), 0, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == at };
                 if !(try_map() || (split(at, PAGE) && try_map())) {
@@ -580,10 +612,15 @@ impl Pages {
             .map(|(&b, &v)| (b, v))
             .collect();
         for (b, v) in hit {
+            // Tek Ev C: a view of a released page is a placeholder already; it only leaves the list.
+            let released = self.sections[v.section].as_ref().and_then(|s| s.split.as_ref()).is_some_and(|h| h[v.offset as usize / PAGE] == crate::release::RELEASED)
+                && crate::release::drop_view(v.section, v.offset as usize / PAGE, b);
             self.views.remove(&b);
-            unsafe {
-                if let Err(e) = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ }, MEM_PRESERVE_PLACEHOLDER) {
-                    host::log!("mem: UnmapViewOfFile2 at {b:#x}: {e}");
+            if !released {
+                unsafe {
+                    if let Err(e) = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ }, MEM_PRESERVE_PLACEHOLDER) {
+                        host::log!("mem: UnmapViewOfFile2 at {b:#x}: {e}");
+                    }
                 }
             }
             let (lo, hi) = (b.max(va), (b + v.len).min(end));

@@ -288,3 +288,9 @@ Kanıtlı (yr-1201-0248 zaman, yr-1201-0253 60 çerçeve yığın):
 - Kartın yerel belleği 30 s'den itibaren ~42 MB/s büyüyor; bütçe 7,249 MB. Donma 115. s'de, yerel 7.08 GB'a gelince başlıyor (kart ms 896, sonra 1904, 7730). Paylaşılan bölüm (PC RAM) açılıştan beri ~4.4-4.6 GB dolu, boş RAM <1 GB -> kartın taşırdığı her şey diske gidiyor.
 - stream tile heap'leri 150 s'de 2.88 GB / 45 heap, hiç geri verilmiyor.
 Sıradaki karar: (a) akış tile heap'lerini kart bütçesine göre sınırla/geri ver (0109'da 1536 sınırı donmayı 5.6 GB'a çekmişti: tek başına yetmez), (b) açılıştan dolu 4.4 GB paylaşılan bölümü küçült (write-only 1.5 + coherent 1.16 + placeholder 0.52 GB havuzları karta açık).
+
+## 01.12 03:10 — KARAR (Yiğit): Tek Ev şimdi
+Çift kopyayla sığmıyoruz (kart 7.25 GB bütçe 115 s'de doluyor, RAM taşmayı alamıyor). Ayar/A-B koşuları durdu.
+Hedef: D7 release on send, C aşaması — karta geçmiş ve birkaç saniye dokunulmamış sayfanın RAM'deki aslını bırak (sayfa section'ını kapat), işlemci dokunursa karttaki kopyadan geri getir.
+Kanıt ölçütü: aynı 150 s koşuda süreç özel belleği ve boş RAM (olcer/defter), donmanın kalkması (ozet), kare doğruluğu korunur.
+Adımlar: 1) B aşamasını (VICTORY_POOL_SPLIT=1) tek başına koştur, çalışıyor mu. 2) C: bırakma. 3) C: dokununca karttan geri getirme. 4) ölçüm.

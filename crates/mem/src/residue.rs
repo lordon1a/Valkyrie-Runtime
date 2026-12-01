@@ -63,6 +63,12 @@ pub(crate) fn mode() -> u8 {
 /// `stream`: the streaming pool's page `index` (`mem::pool_page`) has arrived and its bytes are
 /// on the card; from now a processor write to it is residue.
 pub fn graphics_page_sent(index: u32) {
+    if crate::release::on() {
+        // Tek Ev C: released once untouched for a while (release.rs).
+        if let Some((sec, off)) = crate::pool_page_number(index).and_then(crate::page_of) {
+            crate::release::sent(sec, off);
+        }
+    }
     if !on() {
         return;
     }
