@@ -120,10 +120,14 @@ def main():
         time.sleep(0.5)
     if not pid:
         return
-    if ad == "auto":
-        time.sleep(3)
-        ad = max((f for f in os.listdir(O.LOGS) if f.startswith("yr-") and f.endswith(".log")),
+    if ad == "auto":  # a log made after this tool started (an older run's log would point at its stall)
+        t_start = time.time()
+        while True:
+            ad = max((f for f in os.listdir(O.LOGS) if f.startswith("yr-") and f.endswith(".log")),
                  key=lambda f: os.path.getmtime(os.path.join(O.LOGS, f)))[:-4]
+            if os.path.getmtime(os.path.join(O.LOGS, ad + ".log")) > t_start and os.path.getctime(os.path.join(O.LOGS, ad + ".log")) > t_start - 5:
+                break
+            time.sleep(1)
     log = os.path.join(O.LOGS, ad + ".log")
     text = b""
     while tetik.encode() not in text:
@@ -223,6 +227,12 @@ def main():
             if c:
                 cb = read(h, c, 0x60) or b""
                 out.append(f"    alt {k}: {c:#x} vt {name(q(h, c) or 0)} [+0x48]={struct.unpack_from('<I', cb, 0x48)[0] if len(cb) >= 0x4c else '?'}")
+    # The frame's job root (game+0x3d9731c passes [game+0x93f3628] to game+0x3d97350, which waits on it):
+    # dumped whichever wait the stall shows.
+    root = q(h, GAME + 0x93f3628)
+    out.append(f"kare iş kökü [game+0x93f3628] = {root and hex(root)}")
+    if root and root not in cands:
+        cands.insert(0, root)
     if cands:
         o = cands[0]
         def dump(title, at, n):
@@ -237,9 +247,9 @@ def main():
             pp = q(h, o + off)
             if pp and pp > 0x10000:
                 dump(f"grup [+{off:#x}] ->", pp, 0x200)
-        arr, cnt = q(h, o + 0x88), (q(h, o + 0x90) or 0) & 0xffff
+        arr, cnt = q(h, o + 0x40), (q(h, o + 0x28) or 0) & 0xffff  # game+0x4f4b630: task i = [[g+0x40]+8i]
         out.append(f"\n== grubun görevleri: {cnt} (dizi {arr and hex(arr)}), kalan [+0xb0] = {(q(h, o + 0xb0) or 0) & 0xffffffff}")
-        for k in range(min(cnt, 64)):
+        for k in range(min(cnt, 200)):
             t = q(h, (arr or 0) + 8 * k)
             b = read(h, t, 0x100) if t else None
             if not b:
