@@ -72,23 +72,23 @@
 
   <!-- class rows (6 rows) -->
   <text x="480" y="362" class="lbl">CONSOLE CLASS (SERIES S)</text>
-  <text x="740" y="362" class="lbl">HOME ON PC (ACTIVE 8 GB PROFILE)</text>
+  <text x="740" y="362" class="lbl">HOME ON PC (TEMP 8 GB BRIDGE · IN_PC=1)</text>
 
   <rect x="465" y="372" width="650" height="36" rx="7" class="box done"/>
   <text x="480" y="395" class="ks">CPU-only memory</text>
   <text x="740" y="395" class="sm">system RAM, at the title's own addresses</text>
 
-  <rect x="465" y="413" width="650" height="36" rx="7" class="box done"/>
+  <rect x="465" y="413" width="650" height="36" rx="7" class="box part"/>
   <text x="480" y="436" class="ks">Graphics heap · 185 MiB</text>
-  <text x="740" y="436" class="sm">cached PC RAM (L0 opened; opt. GPU_UPLOAD)</text>
+  <text x="740" y="436" class="sm">bridge: PC RAM L0 (PCIe) · target: 174M GPU_UPLOAD</text>
 
-  <rect x="465" y="454" width="650" height="36" rx="7" class="box done"/>
+  <rect x="465" y="454" width="650" height="36" rx="7" class="box part"/>
   <text x="480" y="477" class="ks">Write-only "e2" · 1,536 MiB</text>
-  <text x="740" y="477" class="sm">PC RAM chunked-open · targets → VRAM (opt. upload)</text>
+  <text x="740" y="477" class="sm">bridge: PC RAM chunked (PCIe) · targets → VRAM</text>
 
-  <rect x="465" y="495" width="650" height="36" rx="7" class="box done"/>
+  <rect x="465" y="495" width="650" height="36" rx="7" class="box part"/>
   <text x="480" y="518" class="ks">Placeholder area · 1,880 MiB</text>
-  <text x="740" y="518" class="sm">targets/UAV → VRAM · buffers → PC RAM (32 MiB opt.)</text>
+  <text x="740" y="518" class="sm">targets/UAV → VRAM · bridge: buffers in PC RAM</text>
 
   <rect x="465" y="536" width="650" height="36" rx="7" class="box part"/>
   <text x="480" y="559" class="ks">Streaming pool · 3,016 MiB</text>
@@ -164,17 +164,17 @@
 
   <rect x="815" y="845" width="745" height="170" rx="14" fill="#101b14" stroke="#3f7a52" stroke-width="1.5"/>
   <text x="840" y="878" fill="#5fd68a" font-size="18" font-weight="800">One Home (this runtime)</text>
-  <text x="840" y="906" class="s">one home per byte; 8 GB mode keeps CPU-read pools in PC RAM (chunked L0)</text>
-  <text x="840" y="928" class="s">and targets/streamed tiles in VRAM; no write watching or routine copy-back</text>
+  <text x="840" y="906" class="s">one home per byte; no write watching, no per-submit shadow sync or copy-back</text>
+  <text x="840" y="928" class="s">temp 8 GB bridge (IN_PC=1): pools in PC RAM over PCIe; targets/tiles in VRAM</text>
   <text x="840" y="958" class="k">start screen layer time: 0.9–2.6 ms (open-world cost not measured yet)</text>
-  <text x="840" y="982" class="k">RAM wall solved (release on send); now working past 8 GB VRAM wall</text>
+  <text x="840" y="982" class="k">RAM wall solved (release on send); now clearing 8 GB VRAM wall + PCIe bridge</text>
   <text x="840" y="1003" class="s">3D draws started in world load (run_0156); first visible 3D world frame is next.</text>
 
   <!-- legend -->
   <rect x="60" y="1040" width="34" height="16" rx="4" fill="#151f2b" stroke="#5fd68a" stroke-width="2"/>
   <text x="102" y="1053" class="s">working</text>
-  <rect x="195" y="1040" width="34" height="16" rx="4" fill="#151f2b" stroke="#f0b45a" stroke-width="2"/>
-  <text x="237" y="1053" class="s">partial / active bottleneck</text>
+  <rect x="190" y="1040" width="34" height="16" rx="4" fill="#151f2b" stroke="#f0b45a" stroke-width="2"/>
+  <text x="232" y="1053" class="s">temp bridge / bottleneck</text>
   <line x1="440" y1="1048" x2="480" y2="1048" class="flowC"/><text x="490" y="1053" class="s">CPU → GPU (L0 opened pools &amp; uploaded tiles)</text>
   <line x1="840" y1="1048" x2="880" y2="1048" class="flowA"/><text x="890" y="1053" class="s">GPU → CPU (coherent pools, read in place)</text>
   <line x1="1220" y1="1048" x2="1260" y2="1048" class="flowG"/><text x="1270" y="1053" class="s">command lists &amp; render path</text>

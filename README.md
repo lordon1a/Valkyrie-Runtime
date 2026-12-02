@@ -91,11 +91,14 @@ Valkyrie-Runtime follows the design of Native-Runtime, on which it is based:
 
 - **Every byte has one home**, chosen by who reads/writes it and our 8 GB VRAM budget.
 - Render targets, depth/UAV textures and streamed texture tiles live in **VRAM**.
-- In our active 8 GB VRAM profile (`VICTORY_MEM_POOL_IN_PC=1`), CPU-read/written pools (the 185 MiB graphics
-  heap, the 1,536 MiB write-only "e2" pool and the 1,614 MiB coherent pools) stay in **cached PC system RAM**
-  and are exposed to the GPU lazily via `OpenExistingHeapFromAddress` (chunked on demand) so CPU reads stay at
-  full RAM speed and ~1.5+ GB of VRAM is saved for rendering. On higher-VRAM cards (`VICTORY_MEM_POOL_IN_PC=0`),
-  the runtime can instead place write-only regions onto `GPU_UPLOAD` heaps at the title's own virtual address.
+- In our **temporary 8 GB bridge mode** (`VICTORY_MEM_POOL_IN_PC=1`, tracked as a compromise in
+  `GECICI_YAMALAR.md` §5), CPU-read/written pools (the 185 MiB graphics heap, the 1,536 MiB write-only "e2"
+  pool and placeholder CPU buffers) currently stay in **cached PC system RAM** and are exposed to the GPU
+  lazily via `OpenExistingHeapFromAddress` (chunked on demand — the code's `"slow form"`). This is **not**
+  how a true native PC game places hot GPU-read buffers (a native PC game keeps hot GPU data in local VRAM,
+  not across PCIe); it is a deliberate temporary trade-off to survive our 8 GB VRAM wall and avoid the 15–30 s
+  fenced-heap boot stall (`gate5e`) until we can selectively place hot GPU-read spans in VRAM (`GPU_UPLOAD` /
+  `IN_PC=0`).
 - No write watching. No per-submit shadow refresh. No routine copy-back.
 
 The layer's own time was measured at **0.9 to 2.6 ms a frame at the start screen only** (all threads, waits
@@ -196,16 +199,16 @@ The title allocates memory in a handful of classes at boot. Exact placement refl
 profile (`VICTORY_MEM_POOL_IN_PC=1`, default in `araclar/kosu.sh`), with optional `GPU_UPLOAD` card placement
 available when `VICTORY_MEM_POOL_IN_PC=0` on higher-VRAM cards:
 
-| Console class | Size (Series S run) | Active 8 GB home (`VICTORY_MEM_POOL_IN_PC=1`) | Optional card mode (`IN_PC=0`) | Status |
+| Console class | Size (Series S run) | Active 8 GB bridge (`VICTORY_MEM_POOL_IN_PC=1`) | Target / card mode (`IN_PC=0`) | Status |
 |---|---:|---|---|---|
 | CPU-only memory | varies | System RAM, at the title's own addresses | same | working |
-| Graphics heap | 185 MiB (`10+1+27+47+100`) | **Cached PC RAM**, opened as an L0 shared heap via `OpenExistingHeapFromAddress` (CPU reads of bookkeeping nodes / `hot3` flags stay at RAM speed) | Lower 11 MiB descriptor parts stay in PC RAM; upper 174 MiB (tables/constants onward) moves to a `GPU_UPLOAD` heap | working |
-| Write-only (WC) pool, "e2" | 1,536 MiB | **PC RAM**, lazily opened in chunks (`VICTORY_MEM_CHUNKED_OPEN=1`, 4 MiB chunks in recent runs) via `OpenExistingHeapFromAddress` (~1,058 MiB opened in `run_0157`); GPU-written targets/UAV textures placed over it go to **VRAM (`DEFAULT`)** | `GPU_UPLOAD` heaps (`<=2 GiB` each) mapped at the title's address | working |
-| Coherent pools | 1,614 MiB (`1,162+194+258`) | **PC RAM**, lazily opened in chunks via `OpenExistingHeapFromAddress` (~204 MiB opened in `run_0157`) | same | working |
-| Write-only placeholder area | 1,880 MiB (+ 336 MiB target section, 7 MiB RW commit) | Render targets, depth & UAV textures → **VRAM (`DEFAULT`)**; CPU-written buffers → **PC RAM** opened for GPU | Targets/UAV → **VRAM (`DEFAULT`)**; CPU-written → **32 MiB `GPU_UPLOAD` pieces** | working |
-| Streaming pool | 3,016 MiB | Per-page 64 KiB sections in RAM during transit → converted & copied to **VRAM tile heaps**, then **released back to Windows** after 5 s untouched (sparse file fallback) | same | **active** (`~390 MB` kernel I/O buffers currently pinned) |
+| Graphics heap | 185 MiB (`10+1+27+47+100`) | **Cached PC RAM**, opened as an L0 shared heap via `OpenExistingHeapFromAddress` (CPU reads of bookkeeping nodes / `hot3` flags stay at RAM speed, but GPU reads cross PCIe) | Lower 11 MiB descriptor parts stay in PC RAM; upper 174 MiB (tables/constants onward) moves to a `GPU_UPLOAD` heap | **bridge (`IN_PC=1` slow form)** |
+| Write-only (WC) pool, "e2" | 1,536 MiB | **PC RAM**, lazily opened in chunks (`VICTORY_MEM_CHUNKED_OPEN=1`, 4 MiB chunks) via `OpenExistingHeapFromAddress` (~1,058 MiB opened in `run_0157` — GPU reads cross PCIe); GPU-written targets/UAV textures placed over it go to **VRAM (`DEFAULT`)** | `GPU_UPLOAD` heaps (`<=2 GiB` each) mapped at the title's address (or selective hot slices on 8 GB) | **bridge (`IN_PC=1` slow form)** |
+| Coherent pools | 1,614 MiB (`1,162+194+258`) | **PC RAM**, lazily opened in chunks via `OpenExistingHeapFromAddress` (~204 MiB opened in `run_0157`) | same (read-back memory) | working |
+| Write-only placeholder area | 1,880 MiB (+ 336 MiB target section, 7 MiB RW commit) | Render targets, depth & UAV textures → **VRAM (`DEFAULT`)**; CPU-written buffers → **PC RAM** opened for GPU (crosses PCIe) | Targets/UAV → **VRAM (`DEFAULT`)**; CPU-written → **32 MiB `GPU_UPLOAD` pieces** | **bridge (`IN_PC=1` for buffers)** |
+| Streaming pool | 3,016 MiB | Per-page 64 KiB sections in RAM during transit → converted & copied to **VRAM tile heaps**, then **released back to Windows** after 5 s untouched (sparse file fallback) | same (with transient IO unpin) | **active** (`~390 MB` kernel I/O buffers currently pinned) |
 
-*(Note: an earlier version of this table and diagram mislabeled the 185 MiB graphics heap as `"VRAM, DEFAULT heap"`. It has never been a `DEFAULT` VRAM heap; CPU-read regions in it stay in cached PC RAM.)*
+*(Notes: (1) An earlier version of this table and diagram mislabeled the 185 MiB graphics heap as `"VRAM, DEFAULT heap"`. It has never been a `DEFAULT` VRAM heap; CPU-read regions in it stay in cached PC RAM. (2) Keeping `e2`, the upper graphics heap, and placeholder CPU buffers in PC RAM via `VICTORY_MEM_POOL_IN_PC=1` is a **temporary 8 GB / watchdog compromise**, not a native-PC-like final placement — tracked in `GECICI_YAMALAR.md` §5.)*
 
 ### 5.3 Tile heaps and recycling
 
@@ -421,6 +424,7 @@ open-world load. The full register is `GECICI_YAMALAR.md`. Summary:
 | 3b | PC guard threshold | could stop runs during pagefile growth | done: growth-aware |
 | 4 | World performance | open world will be slow | compose (done), AMD patches (done), fewer list cuts, descriptor cache, DXR |
 | 5 | Permanent IO mark (`VICTORY_IO_MATERIALIZE`) | marks ~390 MB of `ReadFile`/`WriteFile` buffers forever, eroding release-on-send savings over long sessions | track overlapped I/O completion (`OVERLAPPED` / `GetOverlappedResult`) and unpin after completion |
+| 6 | `VICTORY_MEM_POOL_IN_PC=1` ("slow form" PCIe bridge) | keeps `e2`, graphics heap, and placeholder CPU buffers in PC RAM (~1.78 GiB opened in `run_0157`) so GPU reads cross PCIe instead of local VRAM — not native-PC-like; risks PCIe bandwidth bottleneck in open world | fix `gate5e` boot fence watchdog; measure hot GPU-read spans (`mem: bytes the card reads from PC memory`) and move hot spans to VRAM `GPU_UPLOAD` (selective on 8 GB, full `IN_PC=0` on 12+ GB) |
 
 ## 14. Roadmap
 

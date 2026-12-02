@@ -38,6 +38,7 @@ Clear the **8 GB VRAM wall (7,249 MB D3D budget)** and capture the **first visib
 
 ## Open risks
 
+- **`VICTORY_MEM_POOL_IN_PC=1` ("slow form" PCIe compromise, `GECICI_YAMALAR.md` §5):** currently keeps `e2`, graphics heap, and placeholder CPU buffers (~1.78 GiB opened in `run_0157`) in PC RAM read by the GPU over PCIe rather than local VRAM. Temporary bridge for 8 GB VRAM headroom + `gate5e` 18 s watchdog; must be profiled (`mem: bytes the card reads from PC memory`) and replaced with selective hot-slice VRAM `GPU_UPLOAD` placement (or `IN_PC=0` on 12+ GB) once 3D world renders.
 - `VICTORY_IO_MATERIALIZE` permanently marks `~6,249` pages (`~390 MB`) today instead of unpinning after overlapped I/O (`GECICI_YAMALAR.md`).
 - `cb_mirror` stale copies may show up only in the 3D world (`GECICI_YAMALAR.md` §2).
 - `mem::views_cover` trusts no view protection changes except residue census (`VICTORY_READABLE_ASK=1` disables fast path).

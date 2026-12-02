@@ -48,3 +48,14 @@ Bunlar olmadan açık dünya 10 FPS'in üstüne çıkmaz:
 - Şu an: oyunun ReadFile/WriteFile'ına verilen her havuz sayfası "io" işaretleniyor ve bir daha hiç bırakılmıyor (yr-1201-1209: 6.249 sayfa ≈ 390 MB RAM'de kalıcı).
 - Risk: uzun oyunda okuyucu tamponları dolaştıkça işaretli sayfa sayısı büyür, Tek Ev C'nin kazancını yer.
 - Kalıcı yol: overlapped okumanın bitişini izleyip (OVERLAPPED olayı / GetOverlappedResult) işareti o zaman kaldırmak; ya da yalnız Bink'in sabit tamponlarını tanıyıp onları ayrı tutmak.
+
+## 5. `VICTORY_MEM_POOL_IN_PC=1` — geçici mimari taviz ("slow form" PCIe okuması) (02.12, Yiğit'in kuralı)
+- Şu an: `araclar/kosu.sh` varsayılan olarak `VICTORY_MEM_POOL_IN_PC=1` ile koşuyor. Bu yüzden `e2` yazma-birleşik havuzu (1.536 MiB), `graphics heap` (185 MiB) ve `placeholder area` CPU-yazılı tamponları VRAM'e (`GPU_UPLOAD` / `DEFAULT`) gitmiyor; normal PC RAM'inde kalıp GPU'ya `OpenExistingHeapFromAddress` (L0) üzerinden **PCIe üstünden** okutuluyor (`run_0157`: toplam ~1,78 GiB PC RAM GPU için açık).
+- Neden bu taviz verildi (iki kısa vadeli engel yüzünden):
+  1. 8 GB VRAM (7.249 MB bütçe) şu an zaten 7.76–8.26 GB'a vuruyor; 1.5–2 GB'ı daha VRAM'e koyunca yer kalmıyor.
+  2. `card.rs::fence()` ilk çitli `CreateHeap` çağrısında NVIDIA sürücüsünü 15–30 s kilitliyor ve oyunun 18 s boot watchdog'unu tetikliyor (`gate5e`).
+- Risk (normal native PC oyunu gibi DEĞİL): Gerçek bir native PC oyunu GPU'nun sıcak okuduğu tampon/sabit/köşe verisini PCIe üstünden (15–24 GB/s) sistem RAM'inden okutmaz; VRAM'den (384 GB/s) okutur. Açık dünyada `e2` veya `graphics heap` üstünden GPU okuma trafiği yükselirse PCIe bant genişliği FPS'i boğar. Ayrıca global `IN_PC=1` anahtarı "ya hep ya hiç" olduğu için gerçek One Home VRAM yerleşimini gizliyor.
+- Kalıcı yol:
+  1. `gate5e` boot çitleme beklemesini çözmek (device + erken yerleşim, oyunun 18 s watchdog'u başlamadan önce).
+  2. 3D dünya açıldığında `mem: bytes the card reads from PC memory` sayaçlarıyla gerçek sıcak aralıkları ölçmek.
+  3. 12–16+ GB kartlarda `IN_PC=0` tam VRAM yerleşimini açmak; 8 GB kartlarda ise tüm 1.5 GB yerine yalnız GPU'nun her karede sıcak okuduğu dar aralıkları (ör. 27 MiB `tables and constants` ve sıcak `e2` dilimleri) seçici olarak VRAM'e (`GPU_UPLOAD` / `DEFAULT`) almak, CPU-okunan kısımları RAM'de bırakmak.

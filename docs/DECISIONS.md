@@ -69,17 +69,26 @@ Newest at the bottom. Each entry: date, decision, why, evidence. Superseded deci
 - **Evidence.** The run at 101 s was cut during pagefile growth; run_0094 reached 240 s after the change.
   Commit 10ec4cb.
 
-## D9 · 2026-12-01 · 8 GB VRAM profile keeps CPU-read pools in PC RAM (chunked L0 open)
+## D9 · 2026-12-01 (flagged as temporary bridge 2026-12-02) · 8 GB VRAM bridge keeps pools in PC RAM (chunked L0 open)
 - **Decision.** Default `kosu.sh` runs with `VICTORY_MEM_POOL_IN_PC=1` and `VICTORY_MEM_CHUNKED_OPEN=1`
   (`VICTORY_MEM_CHUNK_MB=4` in recent runs).
-- **Why.**
-  - Keeping the 185 MiB graphics heap, 1,536 MiB e2 write-only pool, and 1,614 MiB coherent pools in cached PC
-    RAM (opened lazily via `OpenExistingHeapFromAddress`) leaves ~1.5+ GB of VRAM for rendering, avoids the
-    15–30 s fenced-heap driver wait at boot, and keeps CPU reads (e.g. graphics heap bookkeeping nodes and
-    `hot3` flags) at full RAM speed instead of crossing PCIe.
+- **Status.** **Temporary architectural compromise / bridge (`GECICI_YAMALAR.md` §5 — NOT final native-PC-like placement).**
+- **Why (short-term necessity).**
+  - Keeping the 185 MiB graphics heap, 1,536 MiB e2 write-only pool, and placeholder CPU buffers in cached PC
+    RAM (opened lazily via `OpenExistingHeapFromAddress`, `"slow form"`) leaves ~1.5+ GB of VRAM free while we
+    are still over the 7,249 MB VRAM budget, avoids the 15–30 s fenced-heap driver wait that trips the title's
+    18 s boot watchdog (`gate5e`), and keeps CPU reads (e.g. graphics heap bookkeeping nodes and `hot3` flags)
+    at full RAM speed.
   - GPU-written render targets / depth / UAV textures placed over e2 or the placeholder area still go to VRAM
     (`DEFAULT` card heaps).
   - Smaller 4 MiB chunked opens reduced GPU shared-memory pinning from 3.6 → 2.9 GB and cut disk paging.
+- **Compromise & risk.** A true native PC game keeps hot GPU-read buffers in local VRAM (~384 GB/s), not in
+  system RAM read across PCIe (~15–24 GB/s). In `run_0157`, ~1.78 GiB of PC RAM is opened for GPU reads
+  (`1,058 MiB` e2 + `521 MiB` graphics/placeholder + `204 MiB` coherent). In open-world rendering, heavy GPU
+  reads across PCIe can bottleneck FPS.
+- **Permanent exit path.** Fix the `gate5e` boot fence/watchdog stall, measure actual per-frame PCIe traffic
+  (`mem: bytes the card reads from PC memory`) once 3D world frames render, and move hot GPU-read spans to
+  VRAM `GPU_UPLOAD` (selective hot slices on 8 GB cards; full `IN_PC=0` on 12–16+ GB cards).
 - **Evidence.** `crates/mem/src/card.rs`, `crates/mem/src/homes/chunks.rs`, `yr-1201-0352`, `run_0156`, `run_0157`.
   Commit `75edc3a`.
 
