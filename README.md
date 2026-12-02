@@ -89,37 +89,59 @@ is about the size of the copy model's appetite.
 
 Valkyrie-Runtime follows the design of Native-Runtime, on which it is based:
 
-- **Every byte has one home**, on the side that uses it.
-- The GPU reads the title's data where it lives: VRAM for GPU-only classes, a GPU upload heap for memory the CPU
-  writes and the GPU reads.
-- No write watching. No per-submit refresh. No copy-back unless the CPU really reads GPU-written bytes.
+- **Every byte has one home**, chosen by who reads/writes it and our 8 GB VRAM budget.
+- Render targets, depth/UAV textures and streamed texture tiles live in **VRAM**.
+- In our active 8 GB VRAM profile (`VICTORY_MEM_POOL_IN_PC=1`), CPU-read/written pools (the 185 MiB graphics
+  heap, the 1,536 MiB write-only "e2" pool and the 1,614 MiB coherent pools) stay in **cached PC system RAM**
+  and are exposed to the GPU lazily via `OpenExistingHeapFromAddress` (chunked on demand) so CPU reads stay at
+  full RAM speed and ~1.5+ GB of VRAM is saved for rendering. On higher-VRAM cards (`VICTORY_MEM_POOL_IN_PC=0`),
+  the runtime can instead place write-only regions onto `GPU_UPLOAD` heaps at the title's own virtual address.
+- No write watching. No per-submit shadow refresh. No routine copy-back.
 
-The layer's own time was measured at **0.9 to 2.6 ms a frame** at the start screen (all threads, waits
-excluded). The open world is not proven yet; see §3.
+The layer's own time was measured at **0.9 to 2.6 ms a frame at the start screen only** (all threads, waits
+excluded). That is **not** an open-world measurement — steady-state open-world layer overhead has not been
+measured yet, and during heavy world-load VRAM paging it climbs much higher; see §3.
 
 ## 3. Where it stands today
 
-Honest status, 2026-11-30. Evidence for every line is in `STATUS.md` and `GECICI_YAMALAR.md`.
+Honest status, 2026-12-02. Evidence for every line is in `STATUS.md`, `GECICI_YAMALAR.md`, and run reports.
 
-**Works**
-- Boot to the first present in about 5 s. All imports bound; unknown import calls: 0.
+**Works (measured)**
+- Boot to the first present in about 5 s. 587 imports mapped (`570` implemented, `11` stub-safe, `6` unknown in
+  table); **unknown import calls executed: 0** (`run_0156`, `run_0157`).
 - Series S profile:
   - logo, language menu and the 4K loading screen render correctly;
   - the black screen came from 0x80-aligned constant buffers and is fixed with a bridge (§7).
-- Two-plane compose: 1080p game plane scaled under the 4K UI plane, verified over 1,700 presents.
-- World load survives a full 240 s run: no crash, no GPU loss, no PC-guard stop (run_0094).
-- Series S budgets narrowed by measurement:
+- Two-plane compose: 1080p game plane scaled under the 4K UI plane, verified over 1,700 presents (`run_0079`).
+- Series S boot budgets narrowed by measurement (`run_0094`):
   - target set 710 → 336 MiB;
   - e2 pool 2,199 → 1,536 MiB;
   - about 1 GB saved.
-- Kernel section leak across runs: found and closed (unowned commit growth between runs at noise level).
+- Kernel section leak across runs: found and closed (section heaps opened by address through `mem`'s own view
+  rather than `OpenExistingHeapFromFileMapping`; unowned commit growth between runs at noise level).
+- **Streaming-pool release on send (Stage B + C, `VICTORY_POOL_SPLIT=1` + `VICTORY_RELEASE_ON_SEND=1`)**: built
+  and verified (`yr-1201-0323`, `run_0156`, `run_0157`). Releases `~37,500` sent pages (`~2.35 GiB`) back to
+  Windows, solving the RAM / disk-paging wall during world load.
+- **Kernel I/O deadlock fix (`VICTORY_IO_MATERIALIZE`, commit `c1ee851`)**: resolved the Bink2 `ReadFile`
+  `ERROR_NOACCESS (998)` infinite retry over released pool pages (`run_0156`: 0 retries, 0 error 998s).
+- **Chunked on-demand GPU heap opening (`VICTORY_MEM_CHUNKED_OPEN=1`, `VICTORY_MEM_CHUNK_MB=4`)**: avoids
+  pinning unused spans of the 1,536 MiB e2 pool and 1,614 MiB coherent pools in GPU shared memory.
+- **3D rendering work has begun inside world load** (`run_0156` sec 166: `200` draws, `470` mesh dispatches,
+  `3,905` compute dispatches, `5,667` indirect executes; 3D engine near 100%).
+- **Smaller tile-heap chunks (`VICTORY_TILE_CHUNK_MB=8`)**: measured in `run_0157`, pushing VRAM budget
+  exceedance from `193.5 s / frame 2076` (`run_0156`) to `215.0 s / frame 2173` (+21.5 s, +97 frames).
 
-**Not yet**
-- **First 3D world frame.** At 240 s the world load has not finished; frame 3600 is still loading art.
-- **The 600 s K1 gate.**
-- **The streaming-pool double copy** (about 3 GB). This is the main remaining memory cost; see §5.4.
-- Process private memory peaks at 13.8 GB. Of that, about 4.6–5 GB is VRAM tile heaps that WDDM charges to
-  process commit.
+**Not yet / Current wall**
+- **8 GB VRAM wall (7,249 MB D3D budget).** In `run_0156` / `run_0157`, live VRAM climbs to **7.76–8.26 GB**
+  during world load (`stream: tile heaps` 3.84–4.30 GB + `game's resources` 2.27 GB + `in-place textures`
+  0.50–0.53 GB + `stream: textures` 0.44 GB + `depth twins` 0.19 GB), triggering WDDM paging, 50+ s GPU frames,
+  and the title's 30 s watchdog crash (`game+0x23cf683` in `run_0156`) or stall (`run_0157`).
+- **First visible 3D world frame.** Not yet captured and visually verified on screen.
+- **The 600 s K1 gate.** Open.
+- **`VICTORY_DROP_MIP0=1`** (drop Mip0 on `>=512 px, >=4 mips` reserved streamed 2D textures and clamp SRV LOD
+  floor to 1.0): implemented and unit-tested (`70 passed` in `stream`), **awaiting run verification**.
+- **Permanent kernel I/O pin (`VICTORY_IO_MATERIALIZE`).** Currently marks `~6,249` pages (`~390 MB`)
+  permanently instead of unpinning after overlapped I/O completes; tracked in `GECICI_YAMALAR.md`.
 
 ## 4. Architecture
 
@@ -131,7 +153,7 @@ Honest status, 2026-11-30. Evidence for every line is in `STATUS.md` and `GECICI
    │ PE loader    │ HLE services │ One Home memory  │ D3D12.X→D3D12 │
    │ binder       │ files, DS    │ home table       │ lists, views  │
    │ byte patches │ input, audio │ tile heaps       │ pipelines     │
-   │ CPU patches  │ saves        │ budgets          │ present+compose
+   │ CPU patches  │ saves        │ release on send  │ present+compose
    └──────────────┴──────────────┴────────┬─────────┴───────┬───────┘
                                           │                 │
                                  shader / xlate        rt (DXR BLAS/TLAS)
@@ -141,18 +163,18 @@ Honest status, 2026-11-30. Evidence for every line is in `STATUS.md` and `GECICI
 
 | Crate | Lines (approx.) | Responsibility |
 |---|---:|---|
-| `app` | 80 | Entry point (`yeni-runtime.exe`) and the shader prebuild tool (`victory-prebuild.exe`) |
-| `host` | 7,900 | PE loader, import binding, byte patches by RVA + FNV-1a hash, CPU patches, crash and stall reports, logging |
-| `sys` | 7,050 | System services, input (keyboard/pad, key-file automation), audio, save files, CPU topology and affinity |
-| `mem` | 7,130 | The console memory API (XMem), the home table, physical-page sections, Series S budgets, residency |
-| `stream` | 11,600 | DirectStorage, streaming-pool windows, card copies, tile heaps and recycling, BCPack decode, swizzle |
-| `gfx` | 22,000 | D3D12.X objects → PC D3D12: lists, queues, fences, descriptors, view cache, pipeline library, present, compose |
-| `shader` | 30,500 | Shader store, HLSL lifter, disk cache, CPU reference executor |
-| `xlate` | 69,000 | Offline translator: console GPU code (RDNA 2 / GFX10) → DXIL |
-| `rt` | 3,180 | Ray-tracing builder functions on hardware DXR (BLAS/TLAS); off by default today |
-| `gozlem` | 1,380 | Observability: import counters, frame split, memory sampling, first-cause events, PC guard, run report |
+| `app` | 90 | Entry point (`yeni-runtime.exe`) and the shader prebuild tool (`victory-prebuild.exe`) |
+| `host` | 7,700 | PE loader, import binding, byte patches by RVA + FNV-1a hash, CPU patches, crash and stall reports, logging |
+| `sys` | 6,600 | System services, input (keyboard/pad, key-file automation), audio, save files, CPU topology and affinity |
+| `mem` | 7,700 | Console memory API (XMem), home table, physical-page sections, chunked L0 opening, release on send, Series S budgets |
+| `stream` | 11,400 | DirectStorage, streaming-pool windows, card copies, tile heaps and recycling, Mip0 trimming, BCPack decode, swizzle |
+| `gfx` | 20,900 | D3D12.X objects → PC D3D12: lists, queues, fences, descriptors, view cache, pipeline library, frame pacing, compose |
+| `shader` | 29,300 | Shader store, HLSL lifter, disk cache, CPU reference executor |
+| `xlate` | 66,700 | Offline translator: console GPU code (RDNA 2 / GFX10) → DXIL |
+| `rt` | 3,000 | Ray-tracing builder functions on hardware DXR (BLAS/TLAS); off by default today (`VICTORY_RT_OFF=1`) |
+| `gozlem` | 1,270 | Observability: import counters, frame split, memory sampling, first-cause events, PC guard, run report |
 
-The diagram source is `docs/diagrams/architecture.svg`. Render it with any browser:
+The diagram source is `docs/diagrams/architecture.svg`. Render it with Edge:
 
 ```
 msedge --headless=new --screenshot=architecture.png --window-size=1600,1090 architecture.svg
@@ -165,86 +187,93 @@ msedge --headless=new --screenshot=architecture.png --window-size=1600,1090 arch
 `mem::homes` maps every console GPU virtual address to **exactly one backing**: a D3D12 resource plus an
 offset, at 64 KiB page granularity.
 
-When the title binds an address (a view, a vertex buffer, a copy source), gfx asks the home table. It never
-creates a second copy to hand to the GPU.
+When the title binds an address (a view, a vertex buffer, a copy source), `gfx` asks the home table. It never
+creates a second shadow copy to hand to the GPU.
 
 ### 5.2 Placement by memory class
 
-The title allocates memory in a handful of classes at boot. Each class gets one home chosen by who uses it.
+The title allocates memory in a handful of classes at boot. Exact placement reflects our active 8 GB VRAM
+profile (`VICTORY_MEM_POOL_IN_PC=1`, default in `araclar/kosu.sh`), with optional `GPU_UPLOAD` card placement
+available when `VICTORY_MEM_POOL_IN_PC=0` on higher-VRAM cards:
 
-| Console class | Size (Series S run) | Home on the PC | Status |
-|---|---:|---|---|
-| CPU-only memory | varies | System RAM, at the title's own addresses | working |
-| Graphics heap | 185 MiB | VRAM, DEFAULT heap | working |
-| Write-only (WC) pool, "e2" | 1,536 MiB | GPU upload heap; the CPU writes straight in | working |
-| Coherent pool | ~1.2 GB | System RAM, opened as a D3D heap where the GPU needs it | working |
-| Placeholder space | up to ~3.4 GB | VRAM, mapped in 64 MiB parts | working |
-| Streaming pool | 3,016 MiB | Pagefile section in RAM, copied into VRAM tile heaps | **partial: RAM copy kept** |
+| Console class | Size (Series S run) | Active 8 GB home (`VICTORY_MEM_POOL_IN_PC=1`) | Optional card mode (`IN_PC=0`) | Status |
+|---|---:|---|---|---|
+| CPU-only memory | varies | System RAM, at the title's own addresses | same | working |
+| Graphics heap | 185 MiB (`10+1+27+47+100`) | **Cached PC RAM**, opened as an L0 shared heap via `OpenExistingHeapFromAddress` (CPU reads of bookkeeping nodes / `hot3` flags stay at RAM speed) | Lower 11 MiB descriptor parts stay in PC RAM; upper 174 MiB (tables/constants onward) moves to a `GPU_UPLOAD` heap | working |
+| Write-only (WC) pool, "e2" | 1,536 MiB | **PC RAM**, lazily opened in chunks (`VICTORY_MEM_CHUNKED_OPEN=1`, 4 MiB chunks in recent runs) via `OpenExistingHeapFromAddress` (~1,058 MiB opened in `run_0157`); GPU-written targets/UAV textures placed over it go to **VRAM (`DEFAULT`)** | `GPU_UPLOAD` heaps (`<=2 GiB` each) mapped at the title's address | working |
+| Coherent pools | 1,614 MiB (`1,162+194+258`) | **PC RAM**, lazily opened in chunks via `OpenExistingHeapFromAddress` (~204 MiB opened in `run_0157`) | same | working |
+| Write-only placeholder area | 1,880 MiB (+ 336 MiB target section, 7 MiB RW commit) | Render targets, depth & UAV textures → **VRAM (`DEFAULT`)**; CPU-written buffers → **PC RAM** opened for GPU | Targets/UAV → **VRAM (`DEFAULT`)**; CPU-written → **32 MiB `GPU_UPLOAD` pieces** | working |
+| Streaming pool | 3,016 MiB | Per-page 64 KiB sections in RAM during transit → converted & copied to **VRAM tile heaps**, then **released back to Windows** after 5 s untouched (sparse file fallback) | same | **active** (`~390 MB` kernel I/O buffers currently pinned) |
+
+*(Note: an earlier version of this table and diagram mislabeled the 185 MiB graphics heap as `"VRAM, DEFAULT heap"`. It has never been a `DEFAULT` VRAM heap; CPU-read regions in it stay in cached PC RAM.)*
 
 ### 5.3 Tile heaps and recycling
 
-Streamed textures go into **tile heaps** (64 MiB D3D12 heaps, 64 KiB tiles):
+Streamed textures go into **tile heaps** (configurable via `VICTORY_TILE_CHUNK_MB`, default **8 MiB** D3D12
+heaps, previously 64 MiB; 64 KiB tiles):
 
 - Tiles are retired when the title unmaps the page.
 - A retired tile is reused only after the GPU fence passes for every list that could read it.
 - Heaps that become wholly empty are handed back to the driver.
 
 A blind cap on tile-heap size was tried at 1,024 MiB and at 2,816 MiB. Both starved streaming: textures fell
-back to whole allocations and the GPU was lost. Caps are off by default (`VICTORY_TILE_HEAP_CAP_MB`). VRAM
-pressure has to be handled by the title's own loader budget, not by refusing allocations.
+back to whole allocations and the GPU was lost (`run_0093`). Caps are off by default (`VICTORY_TILE_HEAP_CAP_MB`).
+Dropping heap chunk size from 64 MiB to 8 MiB (`run_0157`) pushed VRAM budget exceedance back by 21.5 s / 97
+frames, confirming that live streamed texture volume (`~4.3 GB` of tile heaps) — not chunk fragmentation — is
+the 8 GB VRAM wall. `VICTORY_DROP_MIP0=1` (skipping Mip0 on `>=512 px, >=4 mips` reserved 2D textures and
+clamping SRV LOD floor to 1.0) is implemented next and awaiting run verification.
 
-### 5.4 The remaining double copy and the plan to close it
+### 5.4 Streaming pool: release on send (Stage B + C)
 
-The title asks for its streaming pool once at boot with `XMemAllocatePhysicalPages`. Today that becomes one
-large pagefile-backed section, fully committed. Data arrives from disk into those RAM pages and is then copied
-into VRAM tile heaps. **The RAM copy stays.** About 3 GB of commit therefore stands in RAM for data the GPU
-already has.
+The title asks for its 3,016 MiB streaming pool once at boot with `XMemAllocatePhysicalPages`. Originally that
+was one large committed pagefile section whose RAM copy stayed alive even after textures were copied to VRAM.
 
-Things that do **not** fix it (all tried or ruled out):
+Things that did **not** fix it (tried or ruled out):
 
 - `DiscardVirtualMemory`, `OfferVirtualMemory`, `MEM_RESET`: they free physical pages, not commit charge.
 - `VirtualFree(MEM_DECOMMIT)` on a mapped section view: not allowed.
-- Reserving the section with `SEC_RESERVE` and committing on first map (`VICTORY_TEK_EV`): implemented and
-  measured. The title maps all 99,776 pages right away, so the peak does not move.
+- `SEC_RESERVE` + commit on first map (`VICTORY_TEK_EV`): implemented and measured, no peak gain because the
+  title maps all pages at boot.
 
-The fix that does work, **release on send**, has five parts:
+What **did** solve it — **release on send** (`crates/mem/src/release.rs`, commits `87db4a3`, `75edc3a`,
+`c1ee851`):
 
-1. **Split the pool.** Give it per-page (64 KiB) sections instead of one section, created lazily.
-2. **Release a page once the card has it.** When a page has fully arrived, has been sent to the card and has no
-   conversion pending:
-   - unmap its CPU view;
-   - leave a no-access placeholder in its place;
-   - close the section, which returns the commit to Windows.
-3. **Fetch on touch.** If the title ever touches a released page:
-   - an exception handler creates a fresh section;
-   - fills it from the card copy (readback);
-   - maps it back and resumes.
+1. **Split the pool (Stage B, `VICTORY_POOL_SPLIT=1`).** Each 64 KiB page gets its own Windows section lazily
+   on first use.
+2. **Release after send (Stage C, `VICTORY_RELEASE_ON_SEND=1`).** Once a page has been sent to the card and
+   stays untouched for `5 s` (`VICTORY_RELEASE_AFTER_MS=5000`; measured in `run_0097` that ~87% of sent pages
+   are never touched again and almost all touches occur within 1 s):
+   - its raw 64 KiB bytes are written to our own **sparse `FILE_FLAG_DELETE_ON_CLOSE` file**;
+   - every CPU view (both the title's and `mem`'s own) is unmapped preserving a placeholder;
+   - the page's section handle is closed, returning both **RAM and Windows commit** (`37,584` pages ≈ `2.35 GiB`
+     released in `run_0156`).
+3. **Why a sparse file instead of GPU VRAM readback?** `stream::card` converts streamed textures from the
+   console's swizzled layout (`4KB_S`) into PC D3D12 layout on upload, so raw console-layout bytes do not exist
+   in the card texture. Restoring from the sparse file gives the CPU exact original bytes on rare touches via
+   the vectored exception handler (`9,576` touches in `run_0156`).
+4. **Kernel I/O safety (`VICTORY_IO_MATERIALIZE`, commit `c1ee851`).** Kernel `ReadFile`/`WriteFile` calls
+   straight into a released placeholder cannot trigger a user-mode VEH fault — Windows fails the call with
+   `ERROR_NOACCESS (998)`, which caused the title's Bink2 reader (`game+0x314200`) to retry every 1 ms forever
+   holding its lock and deadlocking the worker queue. `host`'s `ReadFile`/`WriteFile` hooks now materialize and
+   mark target buffer pages before entering Windows. (Those marks are currently permanent — `~6,249` pages /
+   `~390 MB` in `run_0156` — and will be converted to transient overlapped-I/O unpinning; see `GECICI_YAMALAR.md`.)
 
-   If the title is refilling the page with new data from DirectStorage, no readback is needed.
-4. **Read from the card in the runtime's own code.** Every place in the runtime that re-reads pool bytes after
-   sending must read the card copy instead, or copy card to card: re-conversion at unmap, re-sends after a GPU
-   remap, and copies whose source is a streamed texture.
-5. **Never open a pool section as a D3D12 heap**, so that closing it really frees it.
-
-The RAM copy then lives only for the moments a page is in transit, the same way any PC game stages uploads.
-That is the difference from copy-and-sync. Copy-and-sync keeps two live copies for the whole session and
-reconciles them every frame. Release on send keeps one copy, and the RAM side is transient.
-
-Expected result: process commit drops by roughly the amount of graphics pages sent to the card. The window-tile
-twin (about 784 MB measured) closes with it.
+Unlike copy-and-sync, there is no permanent RAM shadow copy, no write watching, and no per-frame reconcile: RAM
+holds streamed pages only while in transit.
 
 ## 6. Frame life
 
-1. **Record.** Game threads record D3D12.X command lists. gfx translates each call into a PC D3D12 list.
+1. **Record.** Game threads record D3D12.X command lists. `gfx` translates each call into a PC D3D12 list.
    - Lists are cut only where the title waits on a fence value.
-   - Views come from a cache keyed by (type, resource, description) instead of being created every frame.
+   - Views come from a cache keyed by `(type, resource, description)` instead of being created every frame.
    - Pipelines come from a pipeline library. Pipelines bound in an earlier run are built ahead of time on
      worker threads, so the title's create call returns at once.
 2. **Shaders.** Console shader containers are translated offline by `xlate` into DXIL and cached on disk.
    At run time only lookups happen.
-3. **Memory.** Every address resolves through the home table to its single backing. Uploads happen only for
-   bytes the CPU wrote that live on the other side.
-4. **Submit.** Lists go to the direct queue; transfers go to the copy queue. There is no frame cap.
+3. **Memory.** Every address resolves through the home table to its single backing.
+4. **Submit & pacing.** Lists go to the direct queue; transfers go to the copy queue. Frame-event waits pace to
+   the title's requested console frame interval (e.g. 33.3 ms / 30 fps) via a high-resolution waitable timer;
+   `VICTORY_FRAME_PACE=0` disables pacing.
 5. **Present.** The console presents two planes:
    - plane 0, the game at 1920x1080;
    - plane 1, the UI at 3840x2160.
@@ -286,17 +315,19 @@ Three things had to be solved for it.
 The console CPU is AMD Zen 2. The title uses instructions Intel CPUs do not have: `CLZERO`, `MONITORX`/`MWAITX`
 and SSE4a `INSERTQ`/`EXTRQ`.
 
-Handling them with an exception handler worked, but at about **55,000 exceptions a second** in hot loops.
+Handling them with an exception handler worked, but at about **55,000–57,000 exceptions a second** in hot loops.
 
 The hot sites are now patched in place:
 
-- 47 entries in `sites/host.cpu.patches.txt`. Each is guarded by RVA, length and FNV-1a hash of the original
-  bytes.
+- **33 entries** in `sites/host.cpu.patches.txt` (`10` `CLZERO` loops, `2` `MONITORX`, `2` `MWAITX`, and `19`
+  immediate SSE4a `INSERTQ`). Each is guarded by RVA, length and FNV-1a hash of the original bytes.
 - Each replacement does the equivalent work in ordinary x64.
-- The exception handler stays as the fallback for anything cold.
+- The VEH exception handler stays as the fallback for cold sites (including register forms and `EXTRQ`).
 
-On hybrid Intel CPUs, the title's pinned threads should land on P-cores. Affinity is read from Windows topology,
-not assumed.
+For CPU affinity, `sys/src/cpu.rs` reads physical core topology via `GetLogicalProcessorInformation`, presents
+each physical core as a single-threaded core in Windows topology order (on i7-12700H the 6 P-cores come first),
+and maps each pinned game thread to the first logical processor of its core so two pinned engine threads never
+share an SMT sibling.
 
 ## 9. Observability and the PC guard
 
@@ -304,15 +335,16 @@ There is no picture for long stretches of this work, so progress is measured fro
 `gozlem` provides:
 
 - Per-second samples of system commit, process private bytes, free RAM, VRAM budget and usage.
-- Counters for every interesting event (imports, mirrors, refusals, tiles given and freed, composes...).
+- Counters for every interesting event (imports, mirrors, refusals, tiles given and freed, composes, release on send...).
 - **First-cause events** (`OLAY` lines): the first memory threshold, D3D error, GPU loss or crash is written the
   moment it happens.
 - **PC guard.** The project's own machine froze once when a run filled the whole pagefile. The guard now stops
   a run when either of these holds:
   - free commit stays under 400 MB for 3 samples while the commit limit is **not** growing (a recent
-    pagefile growth resets the count);
+    pagefile growth within 10 s resets the count);
   - free RAM stays under 50 MB for 5 samples.
-- A run report (`report.json`, `report.md`, `heartbeat.log`) per run.
+- A run report (`report.json`, `report.md`, `heartbeat.log`) per run, plus external Windows performance counters
+  (`araclar/olcer.py` → `*.olcer.tsv`) and per-owner memory ledgers (`araclar/defter.py`).
 
 ## 10. Repository layout
 
@@ -328,7 +360,7 @@ Valkyrie-Runtime/
 ├── Cargo.toml           workspace
 ├── crates/              the runtime (see §4)
 ├── sites/               byte-patch and site tables (RVA, length, FNV-1a, kind)
-├── araclar/             run script, memory probes, x-ray tools
+├── araclar/             run script, memory probes, x-ray, olcer, defter, bekleyen
 ├── raporlar/            measured reports (baseline, x-ray, AMD disassembly)
 ├── k0_harita/           K0: static map of the executable (imports, memory classes)
 └── docs/
@@ -347,9 +379,9 @@ cargo build --offline --profile diag -p app          # → target\diag\yeni-runt
 bash araclar/kosu.sh 240 "one-variable description" [ENV=value ...]
 ```
 
-- `kosu.sh` sets the Series S profile, turns off the D3D debug layer and presses Enter automatically past the
-  first screens.
-- It runs inside/outside watchdogs and writes `run_XXXX/` reports and `logs/yr-*.log`.
+- `kosu.sh` sets the Series S 8 GB profile (`VICTORY_SERIES_S=1`, `VICTORY_LOW_RAM=1`, `VICTORY_MEM_POOL_IN_PC=1`,
+  `VICTORY_D3D_DEBUG=0`, `VICTORY_RT_OFF=1`) and presses Enter automatically throughout the run.
+- It runs inside/outside watchdogs and writes `run_XXXX/` reports and `logs/yr-*.log` / `.olcer.tsv`.
 - The binary is still called `yeni-runtime.exe` (the project's working name). Run scripts depend on that name.
 
 **One heavy job at a time.** Never build while a game run is going, and never run two games.
@@ -383,20 +415,22 @@ open-world load. The full register is `GECICI_YAMALAR.md`. Summary:
 
 | # | Bridge | Risk | Permanent fix |
 |---|---|---|---|
-| 1 | Tile-heap cap (off) | blind caps starve streaming | real recycling, release on send, mip-0 trimming |
+| 1 | Tile-heap cap (off) | blind caps starve streaming | real recycling, smaller chunks (8 MiB), Mip0 trimming |
 | 2 | `cb_mirror` | stale copy if a buffer is rewritten after its view | fill at submit / raw SRV / fix allocator alignment |
 | 3 | Series S budgets 336 / 1,536 MiB | above the console's own 297 / 1,277 | console sizes for the target set; measure e2's real world peak |
 | 3b | PC guard threshold | could stop runs during pagefile growth | done: growth-aware |
 | 4 | World performance | open world will be slow | compose (done), AMD patches (done), fewer list cuts, descriptor cache, DXR |
+| 5 | Permanent IO mark (`VICTORY_IO_MATERIALIZE`) | marks ~390 MB of `ReadFile`/`WriteFile` buffers forever, eroding release-on-send savings over long sessions | track overlapped I/O completion (`OVERLAPPED` / `GetOverlappedResult`) and unpin after completion |
 
 ## 14. Roadmap
 
 | Gate | Goal | State |
 |---|---|---|
 | K0 | Static map of the executable: imports, threads, memory classes | closed |
-| K1 | 600 s run without a crash, through the world load | open: 240 s reached |
-| — | First 3D world frame through compose | next |
-| K7 | One Home for the streaming pool (release on send) | designed, not built |
+| K7 | One Home for the streaming pool (release on send, Stage B + C) | **built & verified** (`run_0156`, `c1ee851`); transient IO unpin remaining |
+| — | Clear 8 GB VRAM wall (`VICTORY_DROP_MIP0=1` run verification) | **next** |
+| — | First visible 3D world frame through compose | next (3D draws started in `run_0156`) |
+| K1 | 600 s run without a crash, through the world load | open (currently hitting 8 GB VRAM wall around 193–215 s) |
 | — | Budgets back to console size; `cb_mirror` replaced | planned |
 | — | World performance: list cuts, descriptor reuse, ray query RT | planned |
 
@@ -408,5 +442,6 @@ open-world load. The full register is `GECICI_YAMALAR.md`. Summary:
 - `crates/xlate` comes from the VIctory shader translator (`victory-shader`, GPL-3.0-or-later) and keeps that
   licence.
 - Original code here: `gozlem`, the Series S work (compose, `cb_mirror`, budgets, display-option site), the PC
-  guard, CPU patches, the kernel section leak fix, tile-heap cap experiments and the run tooling.
+  guard, AMD→Intel CPU patches, the kernel section leak fix, release on send (Stage B + C + `VICTORY_IO_MATERIALIZE`),
+  chunked GPU heap opening tuning, tile-heap sizing & Mip0 trimming, and the run/measurement tooling.
 - No game assets, no executable, no SDK headers or documentation are part of this repository.

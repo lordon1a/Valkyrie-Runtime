@@ -15,7 +15,8 @@ Newest at the bottom. Each entry: date, decision, why, evidence. Superseded deci
 ## D2 · 2026-11-30 · Series S profile for this machine
 - **Decision.** Run as Series S (`VICTORY_SERIES_S=1`).
 - **Why.**
-  - The title's own budgets are smaller on S: the streaming pool is 3,977 MiB against 6,236 MiB on X.
+  - The title's own budgets are smaller on S: the streaming pool is 3,977 MiB (lowered to 3,016 MiB under
+    `VICTORY_LOW_RAM=1`) against 6,236 MiB on X.
   - The game plane is 1080p.
   - Both fit an 8 GB card better.
 - **Evidence.** STATUS 30.11 10:45; run_0033 onward.
@@ -36,7 +37,7 @@ Newest at the bottom. Each entry: date, decision, why, evidence. Superseded deci
 - **Why.**
   - A cap at 2,816 MiB gave 12,054 refusals.
   - Textures fell back to whole allocations, process memory rose to 15 GB, and the GPU was lost (run_0093).
-  - VRAM pressure must be handled by the title's loader budget and by recycling, not by refusals.
+  - VRAM pressure must be handled by the title's loader budget, recycling, and mip-level trimming, not by refusals.
 - **Evidence.** run_0077, run_0093. Commit 10ec4cb.
 
 ## D6 · 2026-11-30 · Series S boot budgets set by measurement
@@ -45,19 +46,60 @@ Newest at the bottom. Each entry: date, decision, why, evidence. Superseded deci
 - **Why.** The earlier X-sized values (710 / 2,199) wasted about 1 GB of section commit.
 - **Evidence.** STATUS 30.11; run_0094. Commit 10ec4cb.
 
-## D7 · 2026-11-30 · Streaming pool: release on send (designed, not built)
+## D7 · 2026-11-30 (implemented 2026-12-01) · Streaming pool: release on send
 - **Decision.** Close the streaming-pool double copy by:
-  - per-page sections;
-  - closing a page's section after the card has the page;
-  - fetching on touch from the card copy.
+  - per-page 64 KiB sections created lazily (`VICTORY_POOL_SPLIT=1`, Stage B);
+  - 5 s after a page is sent to the card (`VICTORY_RELEASE_ON_SEND=1`, Stage C), spill its raw 64 KiB bytes to
+    a sparse `DELETE_ON_CLOSE` file, unmap every view to a placeholder, and close the section handle to return
+    both RAM and commit to Windows;
+  - on a rare CPU touch, restore the raw bytes from the sparse file via a VEH fault handler.
+- **Note on design revision.** Early notes envisioned restoring from GPU VRAM readback. In implementation,
+  `stream::card` converts streamed textures from console `4KB_S` swizzle into PC layout on upload, so raw
+  console bytes do not exist in VRAM textures; the sparse backing file is both exact and avoids GPU stalls.
 - **Rejected.**
   - Discard / Offer / MEM_RESET: they do not return commit.
   - Decommit on section views: not allowed.
   - SEC_RESERVE + commit at map: measured, no peak gain, because the title maps every page at boot.
-- **Evidence.** STATUS 30.11 10:10 (`VICTORY_TEK_EV` run); README §5.4.
+- **Evidence.** `yr-1201-0323` (peak private 16.6 → 13.7 GB), `run_0156` (37,584 pages / ~2.35 GiB released).
+  Commits `87db4a3`, `75edc3a`, `c1ee851`.
 
 ## D8 · 2026-11-30 · PC guard is growth-aware
 - **Decision.** The commit rule ignores low free commit while Windows is growing the pagefile (limit grew in the
   last 10 s).
 - **Evidence.** The run at 101 s was cut during pagefile growth; run_0094 reached 240 s after the change.
   Commit 10ec4cb.
+
+## D9 · 2026-12-01 · 8 GB VRAM profile keeps CPU-read pools in PC RAM (chunked L0 open)
+- **Decision.** Default `kosu.sh` runs with `VICTORY_MEM_POOL_IN_PC=1` and `VICTORY_MEM_CHUNKED_OPEN=1`
+  (`VICTORY_MEM_CHUNK_MB=4` in recent runs).
+- **Why.**
+  - Keeping the 185 MiB graphics heap, 1,536 MiB e2 write-only pool, and 1,614 MiB coherent pools in cached PC
+    RAM (opened lazily via `OpenExistingHeapFromAddress`) leaves ~1.5+ GB of VRAM for rendering, avoids the
+    15–30 s fenced-heap driver wait at boot, and keeps CPU reads (e.g. graphics heap bookkeeping nodes and
+    `hot3` flags) at full RAM speed instead of crossing PCIe.
+  - GPU-written render targets / depth / UAV textures placed over e2 or the placeholder area still go to VRAM
+    (`DEFAULT` card heaps).
+  - Smaller 4 MiB chunked opens reduced GPU shared-memory pinning from 3.6 → 2.9 GB and cut disk paging.
+- **Evidence.** `crates/mem/src/card.rs`, `crates/mem/src/homes/chunks.rs`, `yr-1201-0352`, `run_0156`, `run_0157`.
+  Commit `75edc3a`.
+
+## D10 · 2026-12-01 · Kernel I/O materialization over released pool pages
+- **Decision.** `host`'s `ReadFile` and `WriteFile` hooks call `mem::io_prepare` before entering Windows
+  (`VICTORY_IO_MATERIALIZE`, on by default when release on send is active), restoring any released page and
+  marking it non-releasable.
+- **Why.** Kernel `ReadFile` into an unmapped placeholder does not invoke the user-mode VEH handler; Windows
+  returns `ERROR_NOACCESS (998)`. The title's Bink2 reader (`game+0x314200`) retries error 998 every 1 ms
+  forever while holding lock `game+0x78f5e00`, starving Queue 1 workers and deadlocking Task 63.
+- **Status.** Working, with permanent mark (~390 MB in `run_0156`) tracked as a temporary bridge in
+  `GECICI_YAMALAR.md` until replaced with overlapped-I/O completion unpinning.
+- **Evidence.** `run_0156` (`yr-1201-1209`: 0 error 998s, 0 `0x3142b2` loops, 5,436 pages kept). Commit `c1ee851`.
+
+## D11 · 2026-12-01 · Configurable tile-heap chunks (8 MiB) & Mip0 drop for 8 GB VRAM
+- **Decision.** Reduce default tile-heap chunk size from 64 MiB to 8 MiB (`VICTORY_TILE_CHUNK_MB=8`) and add
+  `VICTORY_DROP_MIP0=1` (drop Mip0 on `>=512 px, >=4 mips` reserved 2D textures and clamp SRV LOD floor to 1.0).
+- **Why.** In `run_0156`, live VRAM hit 7.76 / 7.25 GB (`stream: tile heaps` 3.84 GB). Reducing chunk size to
+  8 MiB (`run_0157`) delayed budget exceedance from 193.5 s to 215.0 s (+21.5 s, +97 frames) but tile heaps
+  still reached 4.30 GB, proving live streamed texture volume (~2.22 GB of tiles) is the wall. Dropping Mip0
+  targets ~75% of large tiled texture bytes (~1.5–1.65 GB expected VRAM savings).
+- **Status.** `VICTORY_TILE_CHUNK_MB=8` measured (`run_0157`); `VICTORY_DROP_MIP0=1` implemented and
+  unit-tested (`70 passed` in `stream`), awaiting run verification.
