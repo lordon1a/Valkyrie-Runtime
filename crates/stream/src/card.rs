@@ -190,14 +190,28 @@ pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> 
 pub const TEXTURE_TILES: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAGS(D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0);
 pub const WINDOW_HEAP: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
 
-/// A small-texture heap: 64 MiB in 4 KiB units.
-const SMALL_CHUNK: u64 = 16384;
 static SMALL_MADE: host::Counter = host::Counter::new("stream: small streamed textures placed at 4 KiB in shared heaps (no 64 KiB tile per level)");
 
 fn small_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SMALL_TEXTURES").map_or(true, |v| v != "0"))
 }
+
+/// Drop Mip0 on large reserved streamed 2D textures (>=512 px, >=4 mips) to fit 8 GB VRAM
+/// (Mip0 alone is ~75% of a texture's tiles; gfx clamps SRV ResourceMinLODClamp to 1.0).
+/// `VICTORY_DROP_MIP0=0` disables it.
+fn drop_mip0() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DROP_MIP0").map_or(true, |v| v != "0"))
+}
+
+fn drop_mip0_for(d: &D3D12_RESOURCE_DESC) -> bool {
+    drop_mip0() && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.MipLevels >= 4 && d.Width.max(d.Height as u64) >= 512
+}
+
+static MIP0_TEXTURES: host::Counter = host::Counter::new("stream: large reserved textures with Mip0 dropped (VICTORY_DROP_MIP0)");
+static MIP0_SKIPPED: host::Counter = host::Counter::new("stream: Mip0 sends skipped (no tiles, no upload, no copy; VICTORY_DROP_MIP0)");
+static MIP0_BYTES_SAVED: host::Counter = host::Counter::new("stream: bytes of Mip0 skipped (VICTORY_DROP_MIP0)");
 
 static STALE_JOBS: host::Counter = host::Counter::new("stream: sends dropped at their finish (the range was freed or sent again meanwhile)");
 static UNKNOWN_AS_4KB_S: host::Counter = host::Counter::new("stream: streamed textures with Layout UNKNOWN read as 4KB_S (inferred from the game's texture sizes)");
@@ -383,9 +397,20 @@ pub fn window_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_BUFFER").map_or(true, |v| v != "0"))
 }
 
-/// Tiles in a new heap of card memory (64 MiB), bytes in a new upload buffer (64 MiB); a larger
-/// request gets a piece its own size.
-const TILE_CHUNK: u64 = 1024;
+/// Tiles in a new heap of card memory (default 8 MiB = 128 tiles; `VICTORY_TILE_CHUNK_MB=64`
+/// restores the old 64 MiB chunks). Smaller chunks let partially freed texture/window/small heaps
+/// empty out and return to Windows instead of being pinned by one live tile (yr-1201-1209: 56×64
+/// MiB opened, only 1 returned despite ~1 GB free across chunks).
+fn tile_chunk() -> u64 {
+    static TILES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TILES.get_or_init(|| {
+        let mb: u64 = std::env::var("VICTORY_TILE_CHUNK_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8);
+        mb.max(1) * 16
+    })
+}
+fn small_chunk() -> u64 {
+    tile_chunk() * 16
+}
 const UPLOAD_CHUNK: u64 = 64 << 20;
 static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
 static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly free card heaps released over the card's budget (the spares too)");
@@ -667,7 +692,8 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), retire_up: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
+        let tc = tile_chunk();
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(tc), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), retire_up: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(tc), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(small_chunk()), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -938,7 +964,7 @@ impl D3dCard {
     /// One tile of card memory for the window, from a heap that holds buffers.
     fn page_run(&mut self) -> windows::core::Result<Run> {
         if let Some((c, s)) = self.page_tiles.take(1, 1) {
-            if self.page_tiles.free_now() < TILE_CHUNK / 2 {
+            if self.page_tiles.free_now() < tile_chunk() / 2 {
                 HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
             }
             return Ok((c, s, 1));
@@ -1120,6 +1146,13 @@ impl D3dCard {
             return None;
         }
         let made = match self.tex_ranges.get(&range) {
+            Some(r) if r.subs.is_empty() => {
+                // VICTORY_DROP_MIP0: range stays registered so pool never copies it into the
+                // window buffer, but no tiles/upload/copy are spent on it.
+                MIP0_SKIPPED.hit();
+                MIP0_BYTES_SAVED.add(r.len);
+                return None;
+            }
             Some(r) => {
                 let t = &self.textures[&r.tex];
                 let (fps, rows, total) = self.footprints(&t.desc, &r.subs);
@@ -1433,6 +1466,11 @@ impl D3dCard {
         if reserved {
             unsafe { self.device.GetResourceTiling(&res, None, Some(&mut packed), None, Some(&mut n), 0, tiling.as_mut_ptr()) };
         }
+        let drop0 = reserved && drop_mip0_for(&desc);
+        if drop0 {
+            gfx::set_mip_floor(res.as_raw(), 1);
+            MIP0_TEXTURES.hit();
+        }
         mem::set_home(va as usize, len as usize, &res, 0);
         let block = pattern.block_bytes() as u64;
         let mut ranges = Vec::new();
@@ -1456,7 +1494,8 @@ impl D3dCard {
                 let gpu = base + l.start as u64;
                 let r = id(gpu, l.len as u64);
                 ranges.push((gpu, l.len as u64, r));
-                self.tex_ranges.insert(r, TexRange { tex: va, subs: vec![a * mips + i as u32], len: l.len as u64, held: false, evicted: false });
+                let subs = if drop0 && i == 0 { Vec::new() } else { vec![a * mips + i as u32] };
+                self.tex_ranges.insert(r, TexRange { tex: va, subs, len: l.len as u64, held: false, evicted: false });
             }
         }
         let ids = ranges.iter().map(|r| r.2).collect();
@@ -1512,6 +1551,7 @@ impl D3dCard {
             let _ = self.flush();
             self.sub.push(crate::submit::Op::Tiles { res: t.res.clone(), region: None, heap: None, start: 0 });
         }
+        gfx::clear_mip_floor(t.res.as_raw());
         self.let_go(t.res);
         if let Some(run) = t.small {
             self.retire_small.push_back((self.value + 1, gfx::card_mark(), run));
@@ -1546,7 +1586,7 @@ impl D3dCard {
     fn tile_run(&mut self, n: u32) -> windows::core::Result<Vec<Run>> {
         let n = n as u64;
         if let Some(p) = self.tiles.take_pieces(n) {
-            if self.tiles.free_now() < TILE_CHUNK / 2 {
+            if self.tiles.free_now() < tile_chunk() / 2 {
                 HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
             }
             return Ok(p);
@@ -1573,7 +1613,7 @@ impl D3dCard {
     /// never given straight back (`release_empty` keeps the lowest empty heap).
     pub fn heaps_wanted(&self) -> (ID3D12Device, Option<u64>, Option<u64>) {
         let over = OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() < 2);
-        let low = |r: &Runs, any: bool| (!over && any && r.free_now() < TILE_CHUNK / 2).then(|| r.chunk_for(1));
+        let low = |r: &Runs, any: bool| (!over && any && r.free_now() < tile_chunk() / 2).then(|| r.chunk_for(1));
         (self.device.clone(), low(&self.tiles, !self.tile_heaps.is_empty()), low(&self.page_tiles, self.window.is_some()))
     }
 
@@ -2548,7 +2588,8 @@ mod tests {
     #[test]
     fn over_budget_only_wholly_free_heaps_are_released() {
         let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
-        let _full = card.tile_run(TILE_CHUNK as u32).unwrap();
+        let tc = tile_chunk();
+        let _full = card.tile_run(tc as u32).unwrap();
         let one = card.tile_run(1).unwrap();
         assert_eq!(card.tile_heaps.iter().filter(|h| h.is_some()).count(), 2);
         assert_eq!(card.give_spares(), 0, "a heap with one live tile stays");
@@ -2566,7 +2607,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(freed, TILE_CHUNK * crate::pool::TILE, "the wholly free heap, the spare, goes");
+        assert_eq!(freed, tc * crate::pool::TILE, "the wholly free heap, the spare, goes");
         assert!(card.tile_heaps[1].is_none() && card.tile_heaps[0].is_some(), "the heap with live tiles stays");
     }
 
@@ -2574,11 +2615,12 @@ mod tests {
     fn tile_heaps_are_made_ahead_when_tiles_run_low() {
         let device = warp();
         let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let tc = tile_chunk();
         assert_eq!(card.heaps_wanted().1, None, "no heap yet: nothing to keep ahead of");
         card.tile_run(1).unwrap();
         assert_eq!(card.heaps_wanted().1, None, "a heap nearly all free");
         HEAPS_LOW.store(false, std::sync::atomic::Ordering::Release);
-        card.tile_run((TILE_CHUNK / 2) as u32).unwrap();
+        card.tile_run((tc / 2) as u32).unwrap();
         assert!(HEAPS_LOW.load(std::sync::atomic::Ordering::Acquire), "the take marked the tiles low");
         let (dev, tiles, _) = card.heaps_wanted();
         let n = tiles.expect("a heap wanted");
@@ -2586,7 +2628,7 @@ mod tests {
         card.add_heap(h, n, false);
         assert_eq!(card.heaps_wanted().1, None, "enough free again");
         let inline = HEAPS_INLINE.get();
-        card.tile_run((TILE_CHUNK / 2) as u32).unwrap();
+        card.tile_run((tc / 2) as u32).unwrap();
         assert_eq!(HEAPS_INLINE.get(), inline, "served by the heap made ahead");
     }
 

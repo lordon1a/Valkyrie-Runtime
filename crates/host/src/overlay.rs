@@ -132,7 +132,7 @@ pub fn place_game_window(w: usize) {
             return; // SPI_GETWORKAREA
         }
         let half = (r[2] - r[0]) / 2;
-        // SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-        SetWindowPos(w, 0, r[0] + half, r[1], half, r[3] - r[1], 0x4014);
+        // SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
+        SetWindowPos(w, 0, r[0] + half, r[1], half, r[3] - r[1], 0x4054);
     }
 }

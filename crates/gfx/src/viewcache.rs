@@ -43,6 +43,64 @@ struct Cache {
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIP_FLOORS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+static ANY_MIP_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIP_FLOOR_VIEWS: host::Counter = host::Counter::new("gfx: shader-resource views clamped to a lower mip floor (VICTORY_DROP_MIP0)");
+
+/// Stream tells gfx that `res` skips mips below `min_mip` (their tiles are not mapped): every
+/// SRV on `res` clamps its LOD floor to at least `min_mip` so shaders never sample unmapped Mip0.
+pub fn set_mip_floor(res: *mut c_void, min_mip: u32) {
+    if res.is_null() || min_mip == 0 {
+        return;
+    }
+    MIP_FLOORS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(res as usize, min_mip);
+    ANY_MIP_FLOOR.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Called when stream drops `res` so a later resource at the same address does not inherit it.
+pub fn clear_mip_floor(res: *mut c_void) {
+    if res.is_null() || !ANY_MIP_FLOOR.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if let Some(m) = MIP_FLOORS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&(res as usize));
+    }
+}
+
+fn mip_floor(res: *mut c_void) -> u32 {
+    if res.is_null() || !ANY_MIP_FLOOR.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    MIP_FLOORS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(res as usize)).copied()).unwrap_or(0)
+}
+
+fn clamp_mip_floor(d: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, floor: u32) {
+    let apply = |most: &mut u32, levels: &mut u32, clamp: &mut f32| {
+        if *most < floor {
+            if *levels == 1 {
+                *most = floor;
+            } else {
+                *clamp = clamp.max(floor as f32);
+            }
+            MIP_FLOOR_VIEWS.hit();
+        }
+    };
+    unsafe {
+        if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+            let t = &mut d.Anonymous.Texture2D;
+            apply(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        } else if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+            let t = &mut d.Anonymous.Texture2DArray;
+            apply(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        } else if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE {
+            let t = &mut d.Anonymous.TextureCube;
+            apply(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        } else if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY {
+            let t = &mut d.Anonymous.TextureCubeArray;
+            apply(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+    }
+}
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -203,6 +261,11 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
                 b.FirstElement &= !3;
             }
             fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
+        } else {
+            let floor = mip_floor(res);
+            if floor > 0 {
+                clamp_mip_floor(&mut d, floor);
+            }
         }
         d
     });
